@@ -115,7 +115,8 @@ class SlurmNode:
             raise FileNotFoundError(f"Slurm script not found: {script_path}")
 
         assert cls._project_dir is not None
-        remote_dir = f"{cls._project_dir}/jobs/{uuid.uuid4().hex[:10]}"
+        tag = uuid.uuid4().hex[:10]
+        remote_dir = f"{cls._project_dir}/jobs/{tag}"
         absolute_remote_dir = f"${{HOME}}/{remote_dir}"
         job_id: str | None = None
         try:
@@ -143,8 +144,18 @@ class SlurmNode:
             node = ComputeNode(job_id, "127.0.0.1", port)
             await cls._wait_until_healthy(node, tunnel)
             cls.nodes[job_id] = node
+            print(
+                f"[_Acquire Resources_]: Ready (tag: {tag}, job ID: {job_id})",
+                flush=True,
+            )
             return node
-        except BaseException:
+        except BaseException as error:
+            job_label = job_id if job_id is not None else "not assigned"
+            print(
+                f"[_Acquire Resources_]: Failed (tag: {tag}, job ID: "
+                f"{job_label}): {error}",
+                flush=True,
+            )
             if job_id is not None:
                 await cls._close_job(job_id, cancel=True)
             raise
@@ -393,6 +404,10 @@ class SlurmNode:
         await cls._ssh(f"mkdir -p {shlex.quote(remote_dir)}")
         assert cls.target is not None and cls._control_path is not None
         remote_script = f"{remote_dir}/job.sh"
+        print(
+            f"[_Upload Script_]: {script} -> {cls.target}:{remote_script}",
+            flush=True,
+        )
         await cls._run(
             [
                 "scp",
