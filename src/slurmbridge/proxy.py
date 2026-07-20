@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 import uuid
 from typing import Any
 
@@ -43,16 +44,32 @@ class RemoteObject:
                 raise RuntimeError(
                     "Remote object has not been created; use await object.to(node)"
                 )
-            return await self._request(
-                "call",
-                {
-                    "object_id": self.object_id,
-                    "method": method,
-                    "args": list(args),
-                    "kwargs": kwargs,
-                },
-                timeout=_rpc_timeout,
-            )
+            started_at = time.perf_counter()
+            status = "Succeeded"
+            try:
+                return await self._request(
+                    "call",
+                    {
+                        "object_id": self.object_id,
+                        "method": method,
+                        "args": list(args),
+                        "kwargs": kwargs,
+                    },
+                    timeout=_rpc_timeout,
+                )
+            except BaseException:
+                status = "Failed"
+                raise
+            finally:
+                elapsed = time.perf_counter() - started_at
+                class_name = (
+                    self._class_path.rsplit(":", 1)[-1].rsplit(".", 1)[-1]
+                )
+                print(
+                    f"[_RPC Call_]: {class_name}.{method} {status} "
+                    f"in {elapsed:.3f}s",
+                    flush=True,
+                )
 
         return invoke
 

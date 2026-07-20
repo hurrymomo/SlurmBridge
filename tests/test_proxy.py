@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
 
 from slurmbridge.ComputeNode import ComputeNode
 from slurmbridge.proxy import RemoteObject
@@ -63,6 +66,21 @@ class RemoteObjectTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await proxy.close())
         self.assertEqual(proxy.destroyed, ["Counter-1"])
         self.assertFalse(await proxy.close())
+
+    async def test_call_prints_name_status_and_elapsed_time(self):
+        proxy = FakeRemoteObject()
+        await proxy._create()
+        output = StringIO()
+
+        with patch(
+            "slurmbridge.proxy.time.perf_counter", side_effect=[10.0, 10.125]
+        ), redirect_stdout(output):
+            await proxy.run()
+
+        self.assertEqual(
+            output.getvalue(),
+            "[_RPC Call_]: Counter.run Succeeded in 0.125s\n",
+        )
 
 
 if __name__ == "__main__":
