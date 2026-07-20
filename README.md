@@ -66,32 +66,32 @@ To install a fixed local copy:
 python -m pip install .
 ```
 
-## Included example
+## Included examples
 
-The repository's runnable example is kept under `examples/`, separate from the
-library source:
+Each directory under `examples/` is a self-contained example. The first
+example demonstrates a remote Counter:
 
 ```text
 examples/
-├── main.py
-├── job.sh
-└── remote/
-    ├── __init__.py
-    ├── counter.py
-    └── llm.py
+└── counter/
+    ├── main.py
+    ├── job.sh
+    └── remote/
+        ├── __init__.py
+        └── counter.py
 ```
 
-Edit `examples/job.sh` for the modules and virtual environment available on
-your cluster. Then run the Counter example from the `examples/` directory:
+Edit `examples/counter/job.sh` for the modules and virtual environment
+available on your cluster. Then run the example from its own directory:
 
 ```bash
-cd examples
+cd examples/counter
 export SLURM_TARGET="username@login.cluster.example"
 python main.py
 ```
 
 Running from this directory makes `./remote` and `./job.sh` resolve to the
-included example files.
+files belonging to this example.
 
 ## User project layout
 
@@ -155,7 +155,6 @@ module --force purge
 module load python/3.11
 
 source ~/slurmbridge-env/bin/activate
-export PYTHONUNBUFFERED=1
 ```
 
 Do not start the worker in this script. SlurmBridge modifies only the uploaded
