@@ -1,14 +1,13 @@
+import argparse
 import asyncio
-import os
 
 from remote.counter import Counter
 from slurmbridge import SlurmNode
 
 
-async def main() -> None:
+async def main(target: str, remote_dir: str) -> None:
     await SlurmNode.connect(
-        target=os.environ["SLURM_TARGET"],
-        remote_source="./remote",
+        target=target, codebase="./remote", remote_dir=remote_dir
     )
 
     try:
@@ -34,4 +33,8 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("target", help="Slurm login target, such as user@cluster")
+    parser.add_argument("remote_dir", help="Project directory on the cluster")
+    arguments = parser.parse_args()
+    asyncio.run(main(arguments.target, arguments.remote_dir))

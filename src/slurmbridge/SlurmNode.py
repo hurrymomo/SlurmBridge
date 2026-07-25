@@ -19,7 +19,7 @@ from .ComputeNode import ComputeNode
 
 @dataclass
 class _Job:
-    remote_dir: str
+    run_id: str
     tunnel: asyncio.subprocess.Process | None = None
 
 
@@ -27,15 +27,19 @@ class SlurmNode:
     """Process-wide SSH and Slurm manager for one cluster account."""
 
     target: str | None = None
-    remote_source = Path("./remote")
+    codebase: Path | None = None
     ssh_options: tuple[str, ...] = ()
     nodes: dict[str, ComputeNode] = {}
     _jobs: dict[str, _Job] = {}
     _control_path: str | None = None
-    _project_dir: str | None = None
+    _remote_project_dir: str | None = None
+    _remote_dir_input: str | None = None
     _connected = False
     _allocation_timeout = 1800.0
     _startup_timeout = 300.0
+    _mode: str | None = None
+    _run_id: str | None = None
+    _reconnect_info: tuple[str, str, int, str] | None = None
 
     def __new__(cls, *_: object, **__: object) -> SlurmNode:
         raise TypeError("SlurmNode is static; use SlurmNode.connect()")
@@ -45,27 +49,23 @@ class SlurmNode:
         cls,
         target: str,
         *,
-        remote_source: str | Path = "./remote",
+        remote_dir: str,
+        codebase: str | Path | None = None,
+        job_id: str | None = None,
         ssh_options: Sequence[str] = (),
         allocation_timeout: float = 1800,
         startup_timeout: float = 300,
     ) -> type[SlurmNode]:
-        if cls._connected:
-            if target != cls.target:
-                raise RuntimeError(f"Already connected to {cls.target}")
-            return cls
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:@[A-Za-z0-9_.-]+)?", target):
-            raise ValueError("target must be a hostname or username@hostname")
-        source = Path(remote_source)
-        if not source.is_dir():
-            raise FileNotFoundError(f"Remote source directory not found: {source}")
-        if not (source / "__init__.py").is_file():
-            raise FileNotFoundError(
-                f"remote source must be a Python package with __init__.py: {source}"
-            )
-
+        connection_mode, local_codebase = cls._validate_connect_args(
+            target,
+            remote_dir=remote_dir,
+            codebase=codebase,
+            job_id=job_id,
+        )
+        # Initialize class-level state for the connection
+        cls._mode = connection_mode
+        cls.codebase = local_codebase
         cls.target = target
-        cls.remote_source = source
         cls.ssh_options = tuple(ssh_options)
         cls._allocation_timeout = allocation_timeout
         cls._startup_timeout = startup_timeout
@@ -73,92 +73,261 @@ class SlurmNode:
             Path(tempfile.gettempdir())
             / f"slurmbridge-{os.getuid()}-{uuid.uuid4().hex[:10]}.sock"
         )
-        cls._project_dir = ".slurmbridge"
+        # Establish the SSH master connection and prepare the remote environment
         try:
-            await cls._run(
-                [
-                    "ssh",
-                    "-M",
-                    "-S",
-                    cls._control_path,
-                    "-o",
-                    "ControlPersist=600",
-                    "-N",
-                    "-f",
-                    *cls.ssh_options,
-                    target,
-                ]
-            )
-            cls._connected = True
-            await cls._sync_project()
-            return cls
+            await cls._open_ssh_master()
+            # Set the remote project directory and prepare for new or reconnect mode
+            cls._remote_dir_input = remote_dir
+            cls._remote_project_dir = await cls._resolve_remote_dir(remote_dir)
+            if cls._mode == "reconnect":
+                await cls._prepare_reconnect(job_id)
+            else:
+                await cls._prepare_new()
         except BaseException:
-            if cls._control_path and cls.target:
-                await cls._run(
-                    ["ssh", "-S", cls._control_path, "-O", "exit", cls.target],
-                    check=False,
-                )
-            cls._reset()
+            await cls._cleanup_connection()
             raise
+
+        print(
+            f"[_Connect_]: mode: {connection_mode}, "
+            f"remote_dir: {cls._remote_project_dir}",
+            flush=True,
+        )
+        return cls
+
+    @classmethod
+    def _validate_connect_args(
+        cls,
+        target: str,
+        *,
+        remote_dir: str,
+        codebase: str | Path | None,
+        job_id: str | None,
+    ) -> tuple[str, Path | None]:
+        if cls._connected:
+            raise RuntimeError(f"already connected to {cls.target}")
+        if not isinstance(remote_dir, str) or not remote_dir.strip():
+            raise ValueError("remote_dir is required")
+        if "\0" in remote_dir or "\n" in remote_dir or "\r" in remote_dir:
+            raise ValueError("remote_dir contains unsupported characters")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:@[A-Za-z0-9_.-]+)?", target):
+            raise ValueError("target must be a hostname or username@hostname")
+        connection_mode = "reconnect" if job_id is not None else "new"
+        if connection_mode == "new":
+            local_codebase = Path(codebase) if codebase is not None else None
+            if local_codebase is None:
+                raise ValueError("codebase is required when submitting a new job")
+            cls._validate_codebase(local_codebase)
+        else:
+            if not isinstance(job_id, str) or not job_id.isdigit():
+                raise ValueError("job_id must contain only digits")
+            local_codebase = None
+
+        return connection_mode, local_codebase
+
+
+    @classmethod
+    async def _open_ssh_master(cls) -> None:
+        assert cls._control_path is not None and cls.target is not None
+        await cls._run(
+            [
+                "ssh",
+                "-M",
+                "-S",
+                cls._control_path,
+                "-o",
+                "ControlPersist=600",
+                "-N",
+                "-f",
+                *cls.ssh_options,
+                cls.target,
+            ]
+        )
+        cls._connected = True
+
+
+    @classmethod
+    async def _cleanup_connection(cls) -> None:
+        if cls._control_path and cls.target:
+            await cls._run(
+                ["ssh", "-S", cls._control_path, "-O", "exit", cls.target],
+                check=False,
+            )
+        cls._reset()
 
     @classmethod
     async def sbatch(
         cls,
         script: str | Path,
-        *,
-        local_port: int | None = None,
     ) -> ComputeNode:
-        """Submit a user script and return only its HTTP routing information."""
+        """Submit a new job or attach to the Job ID selected by connect()."""
         cls._require_connected()
+        if cls._mode == "reconnect":
+            return await cls._attach_reconnect()
+
         script_path = Path(script)
         if not script_path.is_file():
             raise FileNotFoundError(f"Slurm script not found: {script_path}")
 
-        assert cls._project_dir is not None
-        tag = uuid.uuid4().hex[:10]
-        remote_dir = f"{cls._project_dir}/jobs/{tag}"
-        absolute_remote_dir = f"${{HOME}}/{remote_dir}"
+        run_id, remote_dir = await cls._reserve_run()
         job_id: str | None = None
+        remote_script: str | None = None
         try:
             remote_script = await cls._upload_script(script_path, remote_dir)
             output = (
                 await cls._ssh(
                     "sbatch --parsable "
-                    f'--chdir="{absolute_remote_dir}" '
+                    f"--chdir={shlex.quote(remote_dir)} "
+                    f"--output={shlex.quote(remote_dir + '/slurm.out')} "
+                    f"--error={shlex.quote(remote_dir + '/slurm.err')} "
                     f"{shlex.quote(remote_script)}"
                 )
             ).strip()
             job_id = output.split(";", 1)[0]
             if not job_id.isdigit():
                 raise RuntimeError(f"Unexpected sbatch output: {output!r}")
-            print(f"[_Submit Job_]: Slurm job submitted with ID {output}", flush=True)
-
-            cls._jobs[job_id] = _Job(remote_dir)
-            compute_host, remote_port = await cls._wait_for_server_info(
+            await cls._link_job(job_id, run_id)
+            print(f"[_Submit Job_]: run_id: {run_id}, job_id: {job_id}", flush=True)
+            cls._jobs[job_id] = _Job(run_id)
+            compute_host, remote_port, rpc_token = await cls._wait_for_server_info(
                 job_id, remote_dir
             )
-            port, tunnel = await cls._start_tunnel(
-                compute_host, remote_port, local_port
+            node = await cls._attach_worker(
+                job_id,
+                run_id,
+                compute_host,
+                remote_port,
+                rpc_token,
             )
-            cls._jobs[job_id].tunnel = tunnel
-            node = ComputeNode(job_id, "127.0.0.1", port)
-            await cls._wait_until_healthy(node, tunnel)
-            cls.nodes[job_id] = node
             print(
-                f"[_Acquire Resources_]: Ready (tag: {tag}, job ID: {job_id})",
+                f"[_Acquire Resources_]: Ready (run_id: {run_id}, "
+                f"job ID: {job_id})",
                 flush=True,
             )
             return node
         except BaseException as error:
             job_label = job_id if job_id is not None else "not assigned"
             print(
-                f"[_Acquire Resources_]: Failed (tag: {tag}, job ID: "
-                f"{job_label}): {error}",
+                f"[_Acquire Resources_]: Failed (run_id: {run_id}, "
+                f"job ID: {job_label}): {error}",
                 flush=True,
             )
             if job_id is not None:
-                await cls._close_job(job_id, cancel=True)
+                job = cls._jobs.pop(job_id, None)
+                cls.nodes.pop(job_id, None)
+                if job is not None:
+                    await cls._stop_tunnel(job.tunnel)
             raise
+
+    @classmethod
+    async def _attach_reconnect(cls) -> ComputeNode:
+        assert cls._run_id is not None and cls._reconnect_info is not None
+        run_id = cls._run_id
+        job_id, compute_host, remote_port, rpc_token = cls._reconnect_info
+        if job_id in cls._jobs:
+            raise RuntimeError(f"Slurm job {job_id} is already attached")
+        state = (await cls._ssh(f"squeue -h -j {job_id} -o '%T'")).strip()
+        if state != "RUNNING":
+            state_label = state or "not found"
+            raise RuntimeError(f"Slurm job {job_id} is not running (state: {state_label})")
+
+        node = await cls._attach_worker(
+            job_id,
+            run_id,
+            compute_host,
+            remote_port,
+            rpc_token,
+        )
+        try:
+            await cls._notify_reconnect(node)
+        except BaseException:
+            job = cls._jobs.pop(job_id, None)
+            cls.nodes.pop(job_id, None)
+            if job is not None:
+                await cls._stop_tunnel(job.tunnel)
+            raise
+        print(
+            f"[_Reconnect Job_]: Ready (run_id: {run_id}, job ID: {job_id})",
+            flush=True,
+        )
+        return node
+
+    @staticmethod
+    async def _notify_reconnect(node: ComputeNode) -> None:
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=60)
+        ) as session:
+            async with session.post(
+                f"{node.endpoint}/rpc/reconnect",
+                json={},
+                headers=node.rpc_headers,
+            ) as response:
+                body = await response.json()
+                if response.status != 200 or not body.get("ok"):
+                    raise RuntimeError(f"Worker reconnect cleanup failed: {body!r}")
+
+    @classmethod
+    async def _prepare_new(cls) -> None:
+        assert cls._remote_project_dir is not None
+        await cls._ssh(
+            "mkdir -p "
+            f"{shlex.quote(cls._remote_project_dir + '/jobs')} "
+            f"{shlex.quote(cls._remote_project_dir + '/.jobs')} "
+            f"{shlex.quote(cls._remote_project_dir + '/codebase/remote')} "
+            f"{shlex.quote(cls._remote_project_dir + '/framework/slurmbridge')}"
+        )
+        cls._mode = "new"
+        await cls._sync_project()
+
+    @classmethod
+    async def _prepare_reconnect(cls, job_id: str) -> None:
+        assert cls._remote_project_dir is not None
+        remote_dir = f"{cls._remote_project_dir}/jobs/{job_id}"
+        resolved = (
+            await cls._ssh(
+                f"if test -d {shlex.quote(remote_dir)}; "
+                f"then cd {shlex.quote(remote_dir)} && pwd -P; fi"
+            )
+        ).strip()
+        if not resolved:
+            raise RuntimeError(f"Job does not exist in remote_dir: {job_id}")
+        expected_root = f"{cls._remote_project_dir}/.jobs/"
+        if not resolved.startswith(expected_root):
+            raise RuntimeError(f"Job link points outside .jobs: {job_id}")
+        raw = await cls._read_server_info(remote_dir)
+        if not raw:
+            raise RuntimeError(f"No server info found for Slurm job {job_id}")
+        published_job_id, hostname, port, rpc_token = cls._parse_server_info(raw)
+        if published_job_id != job_id:
+            raise RuntimeError("Worker published a different Slurm job ID")
+        cls._mode = "reconnect"
+        cls._run_id = Path(resolved).name
+        cls._reconnect_info = (published_job_id, hostname, port, rpc_token)
+
+    @classmethod
+    async def _resolve_remote_dir(cls, remote_dir: str) -> str:
+        if remote_dir.startswith("~/"):
+            remote_dir = remote_dir[2:]
+        if remote_dir.startswith("/"):
+            expression = shlex.quote(remote_dir)
+        else:
+            expression = f'"${{HOME}}"/{shlex.quote(remote_dir)}'
+        resolved = (
+            await cls._ssh(
+                f"mkdir -p {expression} && cd {expression} && pwd -P"
+            )
+        ).strip()
+        if not resolved.startswith("/"):
+            raise RuntimeError(f"Unable to resolve remote_dir: {remote_dir!r}")
+        return resolved
+
+    @staticmethod
+    def _validate_codebase(source: Path) -> None:
+        if not source.is_dir():
+            raise FileNotFoundError(f"Codebase directory not found: {source}")
+        if not (source / "__init__.py").is_file():
+            raise FileNotFoundError(
+                f"codebase must be a Python package with __init__.py: {source}"
+            )
 
     @classmethod
     async def cancel(cls, node: ComputeNode) -> None:
@@ -187,6 +356,18 @@ class SlurmNode:
         cls._reset()
 
     @classmethod
+    async def disconnect(cls) -> None:
+        """Close local tunnels and SSH without stopping remote Slurm jobs."""
+        for job in cls._jobs.values():
+            await cls._stop_tunnel(job.tunnel)
+        if cls._connected and cls._control_path and cls.target:
+            await cls._run(
+                ["ssh", "-S", cls._control_path, "-O", "exit", cls.target],
+                check=False,
+            )
+        cls._reset()
+
+    @classmethod
     async def _close_job(cls, job_id: str, *, cancel: bool) -> None:
         job = cls._jobs.pop(job_id, None)
         cls.nodes.pop(job_id, None)
@@ -206,7 +387,9 @@ class SlurmNode:
             timeout=aiohttp.ClientTimeout(total=60)
         ) as session:
             async with session.post(
-                f"{node.endpoint}/rpc/shutdown", json={}
+                f"{node.endpoint}/rpc/shutdown",
+                json={},
+                headers=node.rpc_headers,
             ) as response:
                 body = await response.json()
                 if response.status != 200 or not body.get("ok"):
@@ -243,19 +426,19 @@ class SlurmNode:
     @classmethod
     async def _wait_for_server_info(
         cls, job_id: str, remote_dir: str
-    ) -> tuple[str, int]:
+    ) -> tuple[str, int, str]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + cls._allocation_timeout + cls._startup_timeout
         info_file = f"{remote_dir}/server_info.json"
         while loop.time() < deadline:
-            raw = (
-                await cls._ssh(
-                    f"if test -s {shlex.quote(info_file)}; "
-                    f"then cat {shlex.quote(info_file)}; fi"
-                )
-            ).strip()
+            raw = await cls._read_server_info(remote_dir)
             if raw:
-                return cls._parse_server_info(raw, job_id)
+                published_job_id, hostname, port, rpc_token = (
+                    cls._parse_server_info(raw)
+                )
+                if published_job_id != job_id:
+                    raise RuntimeError("Worker published a different Slurm job ID")
+                return hostname, port, rpc_token
 
             state = (await cls._ssh(f"squeue -h -j {job_id} -o '%T'")).strip()
             if not state:
@@ -278,22 +461,41 @@ class SlurmNode:
             await asyncio.sleep(2)
         raise TimeoutError(f"Timed out waiting for {info_file}")
 
+    @classmethod
+    async def _read_server_info(cls, remote_dir: str) -> str:
+        info_file = f"{remote_dir}/server_info.json"
+        return (
+            await cls._ssh(
+                f"if test -s {shlex.quote(info_file)}; "
+                f"then cat {shlex.quote(info_file)}; fi"
+            )
+        ).strip()
+
     @staticmethod
-    def _parse_server_info(raw: str, job_id: str) -> tuple[str, int]:
+    def _parse_server_info(raw: str) -> tuple[str, str, int, str]:
         try:
             info = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise RuntimeError(f"Invalid server info: {raw!r}") from exc
-        hostname, port = info.get("hostname"), info.get("port")
+            raise RuntimeError("Invalid server info JSON") from exc
+        job_id, hostname, port, rpc_token = (
+            info.get("job_id"),
+            info.get("hostname"),
+            info.get("port"),
+            info.get("rpc_token"),
+        )
+        if not isinstance(job_id, str) or not job_id.isdigit():
+            raise RuntimeError(f"Invalid Slurm job ID: {job_id!r}")
         if not isinstance(hostname, str) or not re.fullmatch(
             r"[A-Za-z0-9_.-]+", hostname
         ):
             raise RuntimeError(f"Invalid server hostname: {hostname!r}")
         if not isinstance(port, int) or not 1 <= port <= 65535:
             raise RuntimeError(f"Invalid server port: {port!r}")
-        if info.get("job_id") is not None and str(info["job_id"]) != job_id:
-            raise RuntimeError("Worker published a different Slurm job ID")
-        return hostname, port
+        if not isinstance(rpc_token, str) or not re.fullmatch(
+            r"[A-Za-z0-9_-]{32,256}", rpc_token
+        ):
+            raise RuntimeError("Invalid or missing RPC token")
+        return job_id, hostname, port, rpc_token
 
     @classmethod
     async def _slurm_failure_details(cls, job_id: str, remote_dir: str) -> str:
@@ -301,8 +503,8 @@ class SlurmNode:
             await cls._ssh(
                 f"sacct -n -j {job_id} "
                 "--format=JobID,State,ExitCode,Reason,NodeList --parsable2; "
-                f"tail -n 40 {remote_dir}/slurm_{job_id}.out 2>/dev/null; "
-                f"tail -n 40 {remote_dir}/slurm_{job_id}.err 2>/dev/null",
+                f"tail -n 40 {shlex.quote(remote_dir + '/slurm.out')} 2>/dev/null; "
+                f"tail -n 40 {shlex.quote(remote_dir + '/slurm.err')} 2>/dev/null",
                 check=False,
             )
         ).strip()
@@ -312,9 +514,8 @@ class SlurmNode:
         cls,
         compute_host: str,
         remote_port: int,
-        local_port: int | None,
     ) -> tuple[int, asyncio.subprocess.Process]:
-        port = local_port or cls._unused_local_port()
+        port = cls._unused_local_port()
         assert cls._control_path is not None and cls.target is not None
         tunnel = await asyncio.create_subprocess_exec(
             "ssh",
@@ -334,6 +535,27 @@ class SlurmNode:
         return port, tunnel
 
     @classmethod
+    async def _attach_worker(
+        cls,
+        job_id: str,
+        run_id: str,
+        compute_host: str,
+        remote_port: int,
+        rpc_token: str,
+    ) -> ComputeNode:
+        tunnel: asyncio.subprocess.Process | None = None
+        try:
+            port, tunnel = await cls._start_tunnel(compute_host, remote_port)
+            node = ComputeNode(job_id, "127.0.0.1", port, run_id, rpc_token)
+            await cls._wait_until_healthy(node, tunnel)
+        except BaseException:
+            await cls._stop_tunnel(tunnel)
+            raise
+        cls._jobs[job_id] = _Job(run_id, tunnel)
+        cls.nodes[job_id] = node
+        return node
+
+    @classmethod
     async def _wait_until_healthy(
         cls,
         node: ComputeNode,
@@ -349,7 +571,9 @@ class SlurmNode:
                     timeout=aiohttp.ClientTimeout(total=3)
                 ) as session:
                     async with session.post(
-                        f"{node.endpoint}/rpc/health", json={}
+                        f"{node.endpoint}/rpc/health",
+                        json={},
+                        headers=node.rpc_headers,
                     ) as response:
                         body = await response.json()
                         if response.status == 200 and body.get("ok"):
@@ -361,14 +585,16 @@ class SlurmNode:
 
     @classmethod
     async def _sync_project(cls) -> None:
-        """Upload user code and the installed SlurmBridge framework once."""
-        assert cls._project_dir is not None
-        user_dir = f"{cls._project_dir}/remote"
-        framework_dir = f"{cls._project_dir}/framework/slurmbridge"
+        """Upload the shared framework and user codebase."""
+        assert cls._remote_project_dir is not None
+        assert cls.codebase is not None
+        user_dir = f"{cls._remote_project_dir}/codebase/remote"
+        framework_dir = f"{cls._remote_project_dir}/framework/slurmbridge"
         await cls._ssh(
-            f"mkdir -p {shlex.quote(user_dir)} {shlex.quote(framework_dir)}"
+            f"mkdir -p {shlex.quote(user_dir)} {shlex.quote(framework_dir)} "
+            f" {shlex.quote(cls._remote_project_dir + '/jobs')}"
         )
-        await cls._sync_directory(cls.remote_source, user_dir)
+        await cls._sync_directory(cls.codebase, user_dir)
         await cls._sync_directory(Path(__file__).parent, framework_dir)
 
     @classmethod
@@ -399,11 +625,41 @@ class SlurmNode:
         )
 
     @classmethod
+    async def _reserve_run(cls) -> tuple[str, str]:
+        assert cls._remote_project_dir is not None
+        for _ in range(20):
+            run_id = uuid.uuid4().hex
+            remote_dir = f"{cls._remote_project_dir}/.jobs/{run_id}"
+            result = (
+                await cls._ssh(
+                    f"if mkdir {shlex.quote(remote_dir)} 2>/dev/null; "
+                    "then printf CREATED; else printf EXISTS; fi"
+                )
+            ).strip()
+            if result == "CREATED":
+                await cls._ssh(f"chmod 700 {shlex.quote(remote_dir)}")
+                return run_id, remote_dir
+        raise RuntimeError("Unable to generate an unused run ID")
+
+    @classmethod
+    async def _link_job(cls, job_id: str, run_id: str) -> None:
+        assert cls._remote_project_dir is not None
+        link = f"{cls._remote_project_dir}/jobs/{job_id}"
+        target = f"../.jobs/{run_id}"
+        result = (
+            await cls._ssh(
+                f"if ln -s {shlex.quote(target)} {shlex.quote(link)} 2>/dev/null; "
+                "then printf CREATED; else printf EXISTS; fi"
+            )
+        ).strip()
+        if result != "CREATED":
+            raise RuntimeError(f"Job path already exists: {link}")
+
+    @classmethod
     async def _upload_script(cls, script: Path, remote_dir: str) -> str:
         """Upload config script and append the framework-owned worker command."""
-        await cls._ssh(f"mkdir -p {shlex.quote(remote_dir)}")
         assert cls.target is not None and cls._control_path is not None
-        remote_script = f"{remote_dir}/job.sh"
+        remote_script = f"{remote_dir}/submit.sh"
         print(
             f"[_Upload Script_]: {script} -> {cls.target}:{remote_script}",
             flush=True,
@@ -419,11 +675,11 @@ class SlurmNode:
                 f"{cls.target}:{remote_script}",
             ]
         )
-        assert cls._project_dir is not None
-        framework_root = f"${{HOME}}/{cls._project_dir}/framework"
-        project_root = f"${{HOME}}/{cls._project_dir}"
+        assert cls._remote_project_dir is not None
+        framework_root = f"{cls._remote_project_dir}/framework"
+        codebase_root = f"{cls._remote_project_dir}/codebase"
         launcher = (
-            f'export PYTHONPATH="{framework_root}:{project_root}:'
+            f'export PYTHONPATH="{framework_root}:{codebase_root}:'
             '${PYTHONPATH:-}"\n'
             "export SLURMBRIDGE_REMOTE=1\n"
             "python -m slurmbridge.runtime.worker"
@@ -477,10 +733,14 @@ class SlurmNode:
     @classmethod
     def _reset(cls) -> None:
         cls.target = None
-        cls.remote_source = Path("./remote")
+        cls.codebase = None
         cls.ssh_options = ()
         cls.nodes = {}
         cls._jobs = {}
         cls._control_path = None
-        cls._project_dir = None
+        cls._remote_project_dir = None
+        cls._remote_dir_input = None
         cls._connected = False
+        cls._mode = None
+        cls._run_id = None
+        cls._reconnect_info = None

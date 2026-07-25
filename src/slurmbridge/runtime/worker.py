@@ -5,6 +5,7 @@ import importlib
 import json
 import os
 import pkgutil
+import secrets
 import socket
 from pathlib import Path
 
@@ -24,7 +25,9 @@ def discover_remote_objects() -> None:
 async def run() -> None:
     discover_remote_objects()
     shutdown_event = asyncio.Event()
-    runner = web.AppRunner(ComputeService(shutdown_event).application())
+    rpc_token = secrets.token_urlsafe(32)
+    service = ComputeService(shutdown_event, rpc_token=rpc_token)
+    runner = web.AppRunner(service.application())
     await runner.setup()
     site = web.TCPSite(runner, host="0.0.0.0", port=0)
     await site.start()
@@ -33,15 +36,21 @@ async def run() -> None:
         raise RuntimeError("HTTP worker did not open a listening socket")
     port = int(sockets[0].getsockname()[1])
 
+    job_id = os.environ.get("SLURM_JOB_ID")
+    if not job_id or not job_id.isdigit():
+        raise RuntimeError("SLURM_JOB_ID is missing or invalid")
     info = {
         "hostname": socket.gethostname(),
         "port": port,
-        "job_id": os.environ.get("SLURM_JOB_ID"),
+        "job_id": job_id,
+        "rpc_token": rpc_token,
     }
     temporary = Path("server_info.tmp")
     destination = Path("server_info.json")
     temporary.write_text(json.dumps(info), encoding="utf-8")
+    temporary.chmod(0o600)
     temporary.replace(destination)
+    destination.chmod(0o600)
     await shutdown_event.wait()
     await runner.cleanup()
 
