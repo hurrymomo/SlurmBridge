@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import os
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -18,7 +19,7 @@ class RemoteObjectSpec:
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
 
-    async def to(self, node: Any, *, persistent_id: str | None = None) -> Any:
+    async def to(self, node: Any, id: str | None = None) -> Any:
         """Create or recover this object on one ComputeNode."""
         from .proxy import bind_remote_object
 
@@ -27,7 +28,7 @@ class RemoteObjectSpec:
             self.class_path,
             self.args,
             self.kwargs,
-            persistent_id=persistent_id,
+            persistent_id=id,
         )
         await proxy._create()
         return proxy
@@ -60,6 +61,9 @@ def remote(cls: _Class) -> _Class:
                 f"{concrete_class.__name__} inherits from a @remote class "
                 "but is not decorated with @remote"
             )
+        inspect.signature(concrete_class.__init__).bind(
+            None, *args, **kwargs
+        )
         return RemoteObjectSpec(concrete_path, tuple(args), dict(kwargs))
 
     cls.__new__ = staticmethod(remote_new)

@@ -37,7 +37,6 @@ class SlurmNode:
     _connected = False
     _allocation_timeout = 1800.0
     _startup_timeout = 300.0
-    _mode: str | None = None
     _run_id: str | None = None
     _reconnect_info: tuple[str, str, int, str] | None = None
 
@@ -51,19 +50,16 @@ class SlurmNode:
         *,
         remote_dir: str,
         codebase: str | Path | None = None,
-        job_id: str | None = None,
         ssh_options: Sequence[str] = (),
         allocation_timeout: float = 1800,
         startup_timeout: float = 300,
     ) -> type[SlurmNode]:
-        connection_mode, local_codebase = cls._validate_connect_args(
+        local_codebase = cls._validate_connect_args(
             target,
             remote_dir=remote_dir,
             codebase=codebase,
-            job_id=job_id,
         )
         # Initialize class-level state for the connection
-        cls._mode = connection_mode
         cls.codebase = local_codebase
         cls.target = target
         cls.ssh_options = tuple(ssh_options)
@@ -76,19 +72,15 @@ class SlurmNode:
         # Establish the SSH master connection and prepare the remote environment
         try:
             await cls._open_ssh_master()
-            # Set the remote project directory and prepare for new or reconnect mode
             cls._remote_dir_input = remote_dir
             cls._remote_project_dir = await cls._resolve_remote_dir(remote_dir)
-            if cls._mode == "reconnect":
-                await cls._prepare_reconnect(job_id)
-            else:
-                await cls._prepare_new()
+            await cls._prepare_new()
         except BaseException:
             await cls._cleanup_connection()
             raise
 
         print(
-            f"[_Connect_]: mode: {connection_mode}, "
+            "[_Connect_]: mode: new, "
             f"remote_dir: {cls._remote_project_dir}",
             flush=True,
         )
@@ -101,8 +93,7 @@ class SlurmNode:
         *,
         remote_dir: str,
         codebase: str | Path | None,
-        job_id: str | None,
-    ) -> tuple[str, Path | None]:
+    ) -> Path:
         if cls._connected:
             raise RuntimeError(f"already connected to {cls.target}")
         if not isinstance(remote_dir, str) or not remote_dir.strip():
@@ -111,18 +102,11 @@ class SlurmNode:
             raise ValueError("remote_dir contains unsupported characters")
         if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:@[A-Za-z0-9_.-]+)?", target):
             raise ValueError("target must be a hostname or username@hostname")
-        connection_mode = "reconnect" if job_id is not None else "new"
-        if connection_mode == "new":
-            local_codebase = Path(codebase) if codebase is not None else None
-            if local_codebase is None:
-                raise ValueError("codebase is required when submitting a new job")
-            cls._validate_codebase(local_codebase)
-        else:
-            if not isinstance(job_id, str) or not job_id.isdigit():
-                raise ValueError("job_id must contain only digits")
-            local_codebase = None
-
-        return connection_mode, local_codebase
+        local_codebase = Path(codebase) if codebase is not None else None
+        if local_codebase is None:
+            raise ValueError("codebase is required when submitting a new job")
+        cls._validate_codebase(local_codebase)
+        return local_codebase
 
 
     @classmethod
@@ -146,23 +130,21 @@ class SlurmNode:
 
 
     @classmethod
-    async def _cleanup_connection(cls) -> None:
+    async def _cleanup_connection(cls, *, preserve_config: bool = False) -> None:
         if cls._control_path and cls.target:
             await cls._run(
                 ["ssh", "-S", cls._control_path, "-O", "exit", cls.target],
                 check=False,
             )
-        cls._reset()
+        cls._reset(preserve_config=preserve_config)
 
     @classmethod
     async def sbatch(
         cls,
         script: str | Path,
     ) -> ComputeNode:
-        """Submit a new job or attach to the Job ID selected by connect()."""
+        """Submit a new job after connect() and attach its worker."""
         cls._require_connected()
-        if cls._mode == "reconnect":
-            return await cls._attach_reconnect()
 
         script_path = Path(script)
         if not script_path.is_file():
@@ -170,7 +152,6 @@ class SlurmNode:
 
         run_id, remote_dir = await cls._reserve_run()
         job_id: str | None = None
-        remote_script: str | None = None
         try:
             remote_script = await cls._upload_script(script_path, remote_dir)
             output = (
@@ -216,6 +197,31 @@ class SlurmNode:
                 cls.nodes.pop(job_id, None)
                 if job is not None:
                     await cls._stop_tunnel(job.tunnel)
+            raise
+
+    @classmethod
+    async def reconnect(cls, job_id: str) -> ComputeNode:
+        """Reconnect to one job using the configuration of this local session."""
+        if not isinstance(job_id, str) or not job_id.isdigit():
+            raise ValueError("job_id must contain only digits")
+        if cls._connected:
+            raise RuntimeError(f"already connected to {cls.target}")
+        if cls.target is None or cls._remote_dir_input is None:
+            raise RuntimeError("No previous SlurmNode connection configuration")
+
+        cls._control_path = str(
+            Path(tempfile.gettempdir())
+            / f"slurmbridge-{os.getuid()}-{uuid.uuid4().hex[:10]}.sock"
+        )
+        try:
+            await cls._open_ssh_master()
+            cls._remote_project_dir = await cls._resolve_remote_dir(
+                cls._remote_dir_input
+            )
+            await cls._prepare_reconnect(job_id)
+            return await cls._attach_reconnect()
+        except BaseException:
+            await cls._cleanup_connection(preserve_config=True)
             raise
 
     @classmethod
@@ -275,7 +281,6 @@ class SlurmNode:
             f"{shlex.quote(cls._remote_project_dir + '/codebase/remote')} "
             f"{shlex.quote(cls._remote_project_dir + '/framework/slurmbridge')}"
         )
-        cls._mode = "new"
         await cls._sync_project()
 
     @classmethod
@@ -299,7 +304,6 @@ class SlurmNode:
         published_job_id, hostname, port, rpc_token = cls._parse_server_info(raw)
         if published_job_id != job_id:
             raise RuntimeError("Worker published a different Slurm job ID")
-        cls._mode = "reconnect"
         cls._run_id = Path(resolved).name
         cls._reconnect_info = (published_job_id, hostname, port, rpc_token)
 
@@ -365,7 +369,7 @@ class SlurmNode:
                 ["ssh", "-S", cls._control_path, "-O", "exit", cls.target],
                 check=False,
             )
-        cls._reset()
+        cls._reset(preserve_config=True)
 
     @classmethod
     async def _close_job(cls, job_id: str, *, cancel: bool) -> None:
@@ -515,24 +519,25 @@ class SlurmNode:
         compute_host: str,
         remote_port: int,
     ) -> tuple[int, asyncio.subprocess.Process]:
-        port = cls._unused_local_port()
         assert cls._control_path is not None and cls.target is not None
-        tunnel = await asyncio.create_subprocess_exec(
-            "ssh",
-            "-S",
-            cls._control_path,
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-N",
-            "-L",
-            f"{port}:{compute_host}:{remote_port}",
-            *cls.ssh_options,
-            cls.target,
-        )
-        await asyncio.sleep(0.5)
-        if tunnel.returncode is not None:
-            raise RuntimeError("SSH port forwarding failed")
-        return port, tunnel
+        for _ in range(5):
+            port = cls._unused_local_port()
+            tunnel = await asyncio.create_subprocess_exec(
+                "ssh",
+                "-S",
+                cls._control_path,
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-N",
+                "-L",
+                f"{port}:{compute_host}:{remote_port}",
+                *cls.ssh_options,
+                cls.target,
+            )
+            await asyncio.sleep(0.5)
+            if tunnel.returncode is None:
+                return port, tunnel
+        raise RuntimeError("SSH port forwarding failed after 5 attempts")
 
     @classmethod
     async def _attach_worker(
@@ -731,16 +736,17 @@ class SlurmNode:
             raise RuntimeError("Call SlurmNode.connect(...) first")
 
     @classmethod
-    def _reset(cls) -> None:
-        cls.target = None
+    def _reset(cls, *, preserve_config: bool = False) -> None:
+        if not preserve_config:
+            cls.target = None
+            cls.ssh_options = ()
         cls.codebase = None
-        cls.ssh_options = ()
         cls.nodes = {}
         cls._jobs = {}
         cls._control_path = None
         cls._remote_project_dir = None
-        cls._remote_dir_input = None
+        if not preserve_config:
+            cls._remote_dir_input = None
         cls._connected = False
-        cls._mode = None
         cls._run_id = None
         cls._reconnect_info = None

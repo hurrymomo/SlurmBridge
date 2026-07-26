@@ -10,6 +10,22 @@ from unittest.mock import AsyncMock, patch
 
 from slurmbridge.ComputeNode import ComputeNode
 from slurmbridge.proxy import RemoteObject
+from slurmbridge.registry import REMOTE_CLASSES
+
+
+class Counter:
+    def run(self, timeout=None):
+        pass
+
+    def close(self):
+        pass
+
+    def increment(self):
+        pass
+
+
+REMOTE_CLASSES["remote.objects.counter:Counter"] = Counter
+REMOTE_CLASSES["remote:Counter"] = Counter
 
 
 class FakeRemoteObject(RemoteObject):
@@ -61,6 +77,33 @@ class RemoteObjectTest(unittest.IsolatedAsyncioTestCase):
                 )
             ],
         )
+
+    async def test_unknown_method_is_rejected_before_rpc(self):
+        proxy = FakeRemoteObject()
+        await proxy._create()
+
+        with self.assertRaisesRegex(AttributeError, "no remote method"):
+            proxy.missing()
+
+        self.assertEqual(proxy.called, [])
+
+    async def test_invalid_arguments_are_rejected_before_rpc(self):
+        proxy = FakeRemoteObject()
+        await proxy._create()
+
+        with self.assertRaises(TypeError):
+            await proxy.increment(1, 2)
+
+        self.assertEqual(proxy.called, [])
+
+    async def test_private_method_is_rejected_by_getattr(self):
+        proxy = FakeRemoteObject()
+        await proxy._create()
+
+        with self.assertRaises(AttributeError):
+            proxy._private
+
+        self.assertEqual(proxy.called, [])
 
     async def test_persistent_objects_get_stable_ids(self):
         from slurmbridge.proxy import bind_remote_object

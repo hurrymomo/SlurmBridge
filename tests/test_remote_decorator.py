@@ -11,6 +11,10 @@ from slurmbridge.proxy import RemoteObject
 
 @remote
 class Base:
+    def __init__(self, value=0, *, option=False):
+        self.value = value
+        self.option = option
+
     def inherited(self):
         return "base"
 
@@ -47,6 +51,20 @@ class RemoteDecoratorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bound._class_path, f"{__name__}:Child")
         self.assertEqual(bound._constructor_args, (1,))
         self.assertEqual(bound._constructor_kwargs, {"option": True})
+        self.assertIs(bound._remote_class, Child)
+
+    async def test_to_accepts_node_and_id(self):
+        spec = Child()
+        node = ComputeNode("123", "127.0.0.1", 8000)
+        with patch.object(RemoteObject, "_create", autospec=True):
+            bound = await spec.to(node, "child-1")
+
+        self.assertEqual(bound.persistent_id, "child-1")
+        self.assertEqual(bound.object_id, "@persistent:child-1")
+
+    def test_invalid_constructor_arguments_are_rejected_locally(self):
+        with self.assertRaises(TypeError):
+            Child(1, 2)
 
     def test_decorated_inheritance_is_registered(self):
         self.assertTrue(issubclass(Child, Base))

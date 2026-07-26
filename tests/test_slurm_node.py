@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from slurmbridge import SlurmNode
@@ -31,8 +32,10 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "already connected"):
             await SlurmNode.connect("ignored", remote_dir="ignored")
 
-    async def test_reconnect_ignores_codebase(self) -> None:
+    async def test_reconnect_only_needs_job_id(self) -> None:
         SlurmNode._reset()
+        SlurmNode.target = "login.example"
+        SlurmNode._remote_dir_input = "project"
         server_info = json.dumps(
             {
                 "hostname": "gpu01",
@@ -61,19 +64,12 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
                 "_read_server_info",
                 new=AsyncMock(return_value=server_info),
             ),
-            patch.object(
-                SlurmNode, "_sync_project", new=AsyncMock()
-            ) as sync_project,
+            patch.object(SlurmNode, "_attach_reconnect", new=AsyncMock()) as attach,
         ):
-            await SlurmNode.connect(
-                "login.example",
-                remote_dir="project",
-                codebase="./path-that-does-not-exist",
-                job_id="123456",
-        )
+            await SlurmNode.reconnect("123456")
 
         self.assertIsNone(SlurmNode.codebase)
-        sync_project.assert_not_awaited()
+        attach.assert_awaited_once_with()
 
     async def test_new_connect_prepares_random_run_and_syncs(self) -> None:
         SlurmNode._reset()
@@ -98,7 +94,6 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
                     codebase=source,
                 )
 
-        self.assertEqual(SlurmNode._mode, "new")
         self.assertIsNone(SlurmNode._run_id)
         sync_project.assert_awaited_once_with()
 
@@ -133,11 +128,13 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(return_value=server_info),
             ),
         ):
-            await SlurmNode.connect(
-                "login.example", remote_dir="project", job_id="123456"
-            )
+            SlurmNode.target = "login.example"
+            SlurmNode._remote_dir_input = "project"
+            with patch.object(
+                SlurmNode, "_attach_reconnect", new=AsyncMock()
+            ):
+                await SlurmNode.reconnect("123456")
 
-        self.assertEqual(SlurmNode._mode, "reconnect")
         self.assertEqual(SlurmNode._run_id, run_id)
         self.assertEqual(
             SlurmNode._reconnect_info,
@@ -149,8 +146,25 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "Job does not exist"):
                 await SlurmNode._prepare_reconnect("123456")
 
+    async def test_disconnect_keeps_only_reconnect_configuration(self) -> None:
+        SlurmNode.codebase = Path("/local/remote")
+        SlurmNode._jobs = {"123456": SimpleNamespace(tunnel=None)}
+        SlurmNode.nodes = {"123456": object()}
+
+        with (
+            patch.object(SlurmNode, "_stop_tunnel", new=AsyncMock()),
+            patch.object(SlurmNode, "_run", new=AsyncMock()),
+        ):
+            await SlurmNode.disconnect()
+
+        self.assertEqual(SlurmNode.target, "login.example")
+        self.assertEqual(SlurmNode._remote_dir_input, "project")
+        self.assertIsNone(SlurmNode.codebase)
+        self.assertEqual(SlurmNode._jobs, {})
+        self.assertEqual(SlurmNode.nodes, {})
+        self.assertFalse(SlurmNode._connected)
+
     async def test_submit_links_job_id_to_run(self) -> None:
-        SlurmNode._mode = "new"
         expected = object()
         with (
             patch.object(
@@ -214,6 +228,32 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
             sync_directory.await_args_list[1].args[1],
             "/remote/project/framework/slurmbridge",
         )
+
+    async def test_start_tunnel_retries_when_local_port_is_taken(self) -> None:
+        failed = SimpleNamespace(returncode=255)
+        connected = SimpleNamespace(returncode=None)
+        with (
+            patch.object(
+                SlurmNode,
+                "_unused_local_port",
+                side_effect=[41000, 41001],
+            ),
+            patch(
+                "slurmbridge.SlurmNode.asyncio.create_subprocess_exec",
+                new=AsyncMock(side_effect=[failed, connected]),
+            ) as create_process,
+            patch(
+                "slurmbridge.SlurmNode.asyncio.sleep",
+                new=AsyncMock(),
+            ),
+        ):
+            port, tunnel = await SlurmNode._start_tunnel("gpu01", 43123)
+
+        self.assertEqual(port, 41001)
+        self.assertIs(tunnel, connected)
+        self.assertEqual(create_process.await_count, 2)
+        self.assertIn("41000:gpu01:43123", create_process.await_args_list[0].args)
+        self.assertIn("41001:gpu01:43123", create_process.await_args_list[1].args)
 
 
 if __name__ == "__main__":

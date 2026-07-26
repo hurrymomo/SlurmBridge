@@ -9,7 +9,7 @@ runs on the allocated compute node.
 
 ## How it works
 
-1. `SlurmNode.connect()` opens SSH and selects new or Job-ID reconnect mode.
+1. `SlurmNode.connect()` opens SSH and synchronizes the local codebase.
 2. In new mode, SlurmBridge synchronizes the framework and the user's Python
    package into the explicitly selected remote directory.
 3. `SlurmNode.sbatch()` uploads a user-provided Slurm configuration script.
@@ -98,8 +98,8 @@ files belonging to this example.
 
 Two additional examples demonstrate reconnection:
 
-- `examples/reconnect_stateless` intentionally raises `ZeroDivisionError` after the
-  first worker starts, then reconnects without requesting new Slurm resources.
+- `examples/reconnect_stateless` disconnects after the first worker starts,
+  then reconnects without requesting new Slurm resources.
   It uses anonymous objects and does not preserve object state.
 - `examples/reconnect_stateful` gives a Counter a persistent ID, disconnects,
   and demonstrates that reconnecting with the same persistent ID preserves its
@@ -249,25 +249,30 @@ if __name__ == "__main__":
 `.to(node)` call immediately creates the real `Counter` on the compute node and
 returns a local `RemoteObject` proxy.
 
+Before sending a method RPC, the proxy uses the locally registered `@remote`
+class to verify that the method exists and that its positional and keyword
+arguments match the Python signature. Invalid calls raise locally without
+executing the method body or contacting the worker.
+
 Give a remote object a persistent ID when its in-memory state must survive a
 local disconnect and reconnect:
 
 ```python
-model = await Model(...).to(node, persistent_id="main-model")
+model = await Model(...).to(node, "main-model")
 ```
 
 After reconnecting to the same Slurm Job ID, using the same persistent ID
 returns the existing remote object without running its constructor again:
 
 ```python
-model = await Model(...).to(node, persistent_id="main-model")
+model = await Model(...).to(node, "main-model")
 ```
 
 Slurm Job IDs and persistent IDs have different roles: the Job ID identifies
 the remote worker, while the persistent ID identifies one object inside that
 worker. When a reconnect is established, the worker releases every anonymous
 object created with `.to(node)` and preserves objects created with
-`.to(node, persistent_id=...)`.
+`.to(node, id)`.
 
 SlurmBridge records the class and JSON constructor arguments used for each
 persistent object. Reusing an ID with the same class and arguments recovers the
@@ -301,24 +306,17 @@ Python objects:
 await SlurmNode.disconnect()
 ```
 
-In a later local process, pass the same remote directory and saved Job ID:
+In the same local process, reconnect using only the saved Job ID. `disconnect()`
+retains the connection configuration needed by `reconnect()`:
 
 ```python
-await SlurmNode.connect(
-    target=target,
-    codebase="./remote",  # accepted for a shared call shape; ignored here
-    remote_dir="projects/qwen-server",
-    job_id="123456",
-)
-node = await SlurmNode.sbatch("./job.sh")
+node = await SlurmNode.reconnect("123456")
 ```
 
-When `job_id` is provided, `connect()` resolves `jobs/<job-id>` and verifies its
-`server_info.json`. Any supplied `codebase` is ignored: it is not validated,
-uploaded, synchronized, or used to overwrite remote code.
-`sbatch()` then reconnects to that worker; its script argument is intentionally
-ignored in reconnect mode, so application code does not need to change between
-new and reconnect runs.
+`reconnect()` resolves `jobs/<job-id>`, verifies `server_info.json`, and rebuilds
+the local SSH tunnel. It does not synchronize code or call `sbatch()`.
+If a selected local forwarding port is claimed before SSH binds it,
+SlurmBridge selects a new port and retries the tunnel setup up to five times.
 
 After `sbatch` returns a Job ID, SlurmBridge creates
 `jobs/<job-id> -> ../.jobs/<run-id>` and prints the Job ID.

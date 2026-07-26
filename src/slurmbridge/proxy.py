@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import time
 import uuid
@@ -11,6 +12,7 @@ from typing import Any
 import aiohttp
 
 from .ComputeNode import ComputeNode
+from .registry import REMOTE_CLASSES
 
 
 async def _destroy_remote(node: ComputeNode, object_id: str) -> None:
@@ -58,6 +60,7 @@ class RemoteObject:
         self._class_path = class_path
         self._constructor_args = constructor_args
         self._constructor_kwargs = constructor_kwargs or {}
+        self._remote_class = REMOTE_CLASSES[class_path]
         self.persistent_id = persistent_id
         self._created = False
         self._finalizer: weakref.finalize | None = None
@@ -65,12 +68,20 @@ class RemoteObject:
     def __getattr__(self, method: str) -> Any:
         if method.startswith("_"):
             raise AttributeError(method)
+        try:
+            member = getattr(self._remote_class, method)
+        except AttributeError:
+            member = None
+        if not callable(member):
+            class_name = self._class_path.rsplit(":", 1)[-1]
+            raise AttributeError(f"{class_name!r} has no remote method {method!r}")
 
         async def invoke(
             *args: Any,
             _rpc_timeout: float | None = None,
             **kwargs: Any,
         ) -> Any:
+            self._validate_method_call(method, args, kwargs)
             if not self._created:
                 raise RuntimeError(
                     "Remote object has not been created; use await object.to(node)"
@@ -88,6 +99,20 @@ class RemoteObject:
             )
 
         return invoke
+
+    def _validate_method_call(
+        self,
+        method: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> None:
+        descriptor = inspect.getattr_static(self._remote_class, method)
+        member = getattr(self._remote_class, method)
+        signature = inspect.signature(member)
+        if isinstance(descriptor, (staticmethod, classmethod)):
+            signature.bind(*args, **kwargs)
+        else:
+            signature.bind(None, *args, **kwargs)
 
     async def _create(self) -> None:
         if self._created:
