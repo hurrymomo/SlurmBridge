@@ -15,6 +15,7 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
         SlurmNode._connected = True
         SlurmNode.target = "login.example"
         SlurmNode._remote_project_dir = "/remote/project"
+        SlurmNode._job_index_dir = "/home/user/.slurmBridge/jobs"
         SlurmNode._remote_dir_input = "project"
         SlurmNode._control_path = "/tmp/control.sock"
         SlurmNode._jobs = {}
@@ -32,15 +33,14 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "already connected"):
             await SlurmNode.connect("ignored", remote_dir="ignored")
 
-    async def test_reconnect_only_needs_job_id(self) -> None:
+    async def test_reconnect_needs_target_and_job_id(self) -> None:
         SlurmNode._reset()
-        SlurmNode.target = "login.example"
-        SlurmNode._remote_dir_input = "project"
         server_info = json.dumps(
             {
                 "hostname": "gpu01",
                 "port": 43123,
                 "job_id": "123456",
+                "run_id": "b" * 32,
                 "rpc_token": "a" * 32,
             }
         )
@@ -56,7 +56,7 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
                 SlurmNode,
                 "_ssh",
                 new=AsyncMock(
-                    return_value=f"/remote/project/.jobs/{run_id}"
+                    return_value=f"/remote/project/runs/{run_id}"
                 ),
             ),
             patch.object(
@@ -66,7 +66,7 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(SlurmNode, "_attach_reconnect", new=AsyncMock()) as attach,
         ):
-            await SlurmNode.reconnect("123456")
+            await SlurmNode.reconnect("login.example", "123456")
 
         self.assertIsNone(SlurmNode.codebase)
         attach.assert_awaited_once_with()
@@ -82,7 +82,7 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
                     SlurmNode,
                     "_resolve_remote_dir",
                     new=AsyncMock(return_value="/remote/project"),
-                ),
+                ) as resolve_remote_dir,
                 patch.object(SlurmNode, "_ssh", new=AsyncMock()),
                 patch.object(
                     SlurmNode, "_sync_project", new=AsyncMock()
@@ -90,11 +90,11 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
             ):
                 await SlurmNode.connect(
                     "login.example",
-                    remote_dir="project",
                     codebase=source,
                 )
 
         self.assertIsNone(SlurmNode._run_id)
+        resolve_remote_dir.assert_awaited_once_with(".slurmBridge")
         sync_project.assert_awaited_once_with()
 
     async def test_reconnect_resolves_job_link_and_reads_info(self) -> None:
@@ -104,6 +104,7 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
                 "hostname": "gpu01",
                 "port": 43123,
                 "job_id": "123456",
+                "run_id": "b" * 32,
                 "rpc_token": "a" * 32,
             }
         )
@@ -119,7 +120,7 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
                 SlurmNode,
                 "_ssh",
                 new=AsyncMock(
-                    return_value=f"/remote/project/.jobs/{run_id}"
+                    return_value=f"/remote/project/runs/{run_id}"
                 ),
             ),
             patch.object(
@@ -128,12 +129,10 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(return_value=server_info),
             ),
         ):
-            SlurmNode.target = "login.example"
-            SlurmNode._remote_dir_input = "project"
             with patch.object(
                 SlurmNode, "_attach_reconnect", new=AsyncMock()
             ):
-                await SlurmNode.reconnect("123456")
+                await SlurmNode.reconnect("login.example", "123456")
 
         self.assertEqual(SlurmNode._run_id, run_id)
         self.assertEqual(
@@ -146,7 +145,7 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "Job does not exist"):
                 await SlurmNode._prepare_reconnect("123456")
 
-    async def test_disconnect_keeps_only_reconnect_configuration(self) -> None:
+    async def test_disconnect_clears_connection_configuration(self) -> None:
         SlurmNode.codebase = Path("/local/remote")
         SlurmNode._jobs = {"123456": SimpleNamespace(tunnel=None)}
         SlurmNode.nodes = {"123456": object()}
@@ -157,8 +156,8 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
         ):
             await SlurmNode.disconnect()
 
-        self.assertEqual(SlurmNode.target, "login.example")
-        self.assertEqual(SlurmNode._remote_dir_input, "project")
+        self.assertIsNone(SlurmNode.target)
+        self.assertIsNone(SlurmNode._remote_dir_input)
         self.assertIsNone(SlurmNode.codebase)
         self.assertEqual(SlurmNode._jobs, {})
         self.assertEqual(SlurmNode.nodes, {})
@@ -173,7 +172,7 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(
                     return_value=(
                         "c" * 32,
-                        "/remote/project/.jobs/" + "c" * 32,
+                        "/remote/project/runs/" + "c" * 32,
                     )
                 ),
             ),
@@ -181,7 +180,7 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
                 SlurmNode,
                 "_upload_script",
                 new=AsyncMock(
-                    return_value="/remote/project/.jobs/" + "c" * 32 + "/submit.sh"
+                    return_value="/remote/project/runs/" + "c" * 32 + "/submit.sh"
                 ),
             ),
             patch.object(SlurmNode, "_ssh", new=AsyncMock(return_value="123456")),
@@ -201,14 +200,75 @@ class SlurmNodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(node, expected)
         link_job.assert_awaited_once_with("123456", "c" * 32)
 
-    async def test_link_job_creates_relative_symlink(self) -> None:
+    async def test_link_job_creates_global_index_symlink(self) -> None:
         ssh = AsyncMock(return_value="CREATED")
         with patch.object(SlurmNode, "_ssh", new=ssh):
             await SlurmNode._link_job("123456", "d" * 32)
 
         command = ssh.await_args.args[0]
-        self.assertIn("../.jobs/" + "d" * 32, command)
-        self.assertIn("/remote/project/jobs/123456", command)
+        self.assertIn("/remote/project/runs/" + "d" * 32, command)
+        self.assertIn("/home/user/.slurmBridge/jobs/123456", command)
+
+    async def test_unlink_job_only_removes_global_index_symlink(self) -> None:
+        ssh = AsyncMock()
+        with patch.object(SlurmNode, "_ssh", new=ssh):
+            await SlurmNode._unlink_job("123456")
+
+        command = ssh.await_args.args[0]
+        self.assertIn("test -L /home/user/.slurmBridge/jobs/123456", command)
+        self.assertIn("rm -- /home/user/.slurmBridge/jobs/123456", command)
+        self.assertNotIn("/remote/project/runs", command)
+
+    async def test_custom_remote_dir_keeps_global_job_index(self) -> None:
+        SlurmNode._reset()
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            (source / "__init__.py").touch()
+            with (
+                patch.object(SlurmNode, "_run", new=AsyncMock()),
+                patch.object(
+                    SlurmNode,
+                    "_resolve_remote_dir",
+                    new=AsyncMock(
+                        side_effect=["/custom/project", "/home/user/.slurmBridge"]
+                    ),
+                ) as resolve_remote_dir,
+                patch.object(SlurmNode, "_prepare_new", new=AsyncMock()),
+            ):
+                await SlurmNode.connect(
+                    "login.example",
+                    codebase=source,
+                    remote_dir="custom/project",
+                )
+
+        self.assertEqual(
+            resolve_remote_dir.await_args_list[0].args,
+            ("custom/project",),
+        )
+        self.assertEqual(
+            resolve_remote_dir.await_args_list[1].args,
+            (".slurmBridge",),
+        )
+        self.assertEqual(
+            SlurmNode._job_index_dir,
+            "/home/user/.slurmBridge/jobs",
+        )
+
+    async def test_uploaded_script_exports_run_id(self) -> None:
+        run_id = "e" * 32
+        ssh = AsyncMock()
+        with (
+            patch.object(SlurmNode, "_run", new=AsyncMock()),
+            patch.object(SlurmNode, "_ssh", new=ssh),
+        ):
+            await SlurmNode._upload_script(
+                Path("job.sh"),
+                f"/remote/project/runs/{run_id}",
+                run_id,
+            )
+
+        command = ssh.await_args.args[0]
+        self.assertIn(f"SLURMBRIDGE_RUN_ID={run_id}", command)
 
     async def test_sync_uses_shared_framework_and_codebase(self) -> None:
         SlurmNode.codebase = Path("/local/remote")

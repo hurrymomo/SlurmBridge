@@ -10,16 +10,26 @@ Run the example from this directory:
 
 ```bash
 cd examples/reconnect_stateless
-python main.py username@login.cluster.example projects/reconnect-stateless
+python main.py connect username@login.cluster.example
 ```
 
-The example uploads `remote/`, submits one Slurm job, and creates an anonymous
-Counter. It then disconnects locally, calls `reconnect(job_id)` in the same
-Python process, and creates a new anonymous Counter without another `sbatch`.
+Connect mode prints the connection and resource-acquisition time, creates an
+anonymous Counter, prints its value, increments it, and prints the new value.
+It then catches a simulated `ZeroDivisionError` and prints a crash summary
+containing the Job ID, resource-acquisition time, and reconnect command.
 The empty `remote/__init__.py` is required only to mark `remote/` as a Python
 package; it does not need to contain imports or initialization code.
 
+Pass the printed Job ID to reconnect mode:
+
+```bash
+python main.py reconnect username@login.cluster.example 123456
+```
+
+Reconnect mode prints the reconnection time and creates a new anonymous
+Counter without submitting another Slurm job.
+
 Reconnect restores communication with the existing server, but this example
 does not preserve object state. Objects created without a persistent ID are
-discarded when reconnecting, so the reconnect step creates a new Counter.
+discarded when reconnecting, so reconnect mode creates a new Counter.
 See `examples/reconnect_stateful` for object-state preservation.

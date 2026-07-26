@@ -5,6 +5,7 @@ import importlib
 import json
 import os
 import pkgutil
+import re
 import secrets
 import socket
 from pathlib import Path
@@ -39,10 +40,14 @@ async def run() -> None:
     job_id = os.environ.get("SLURM_JOB_ID")
     if not job_id or not job_id.isdigit():
         raise RuntimeError("SLURM_JOB_ID is missing or invalid")
+    run_id = os.environ.get("SLURMBRIDGE_RUN_ID")
+    if not run_id or not re.fullmatch(r"[a-f0-9]{32}", run_id):
+        raise RuntimeError("SLURMBRIDGE_RUN_ID is missing or invalid")
     info = {
         "hostname": socket.gethostname(),
         "port": port,
         "job_id": job_id,
+        "run_id": run_id,
         "rpc_token": rpc_token,
     }
     temporary = Path("server_info.tmp")

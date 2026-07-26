@@ -19,6 +19,8 @@ runs on the allocated compute node.
 6. SlurmBridge opens an SSH tunnel from the local machine to the compute node.
 7. Local proxies send asynchronous HTTP requests to objects stored by the
    worker.
+8. A later process can call `SlurmNode.reconnect(target, job_id)` to rebuild
+   the SSH tunnel without synchronizing code or submitting another job.
 
 The remote workspace has this layout:
 
@@ -28,14 +30,20 @@ The remote workspace has this layout:
 │   └── slurmbridge/
 ├── codebase/
 │   └── remote/
-├── .jobs/
+└── runs/
 │   └── <run-id>/
 │       ├── submit.sh
 │       ├── server_info.json
 │       ├── slurm.out
 │       └── slurm.err
-└── jobs/
-    └── <job-id> -> ../.jobs/<run-id>
+```
+
+Job lookup links always live at the fixed default location, including when a
+custom `remote_dir` is used:
+
+```text
+~/.slurmBridge/jobs/
+└── <job-id> -> <remote-dir>/runs/<run-id>
 ```
 
 ## Requirements
@@ -86,11 +94,12 @@ examples/
 ```
 
 Edit `examples/counter/job.sh` for the modules and virtual environment
-available on your cluster. Then run the example from its own directory:
+available on your cluster. Then run the example from its own directory. The
+remote project directory defaults to `.slurmBridge`:
 
 ```bash
 cd examples/counter
-python main.py username@login.cluster.example projects/counter
+python main.py username@login.cluster.example
 ```
 
 Running from this directory makes `./remote` and `./job.sh` resolve to the
@@ -98,8 +107,9 @@ files belonging to this example.
 
 Two additional examples demonstrate reconnection:
 
-- `examples/reconnect_stateless` disconnects after the first worker starts,
-  then reconnects without requesting new Slurm resources.
+- `examples/reconnect_stateless` catches a simulated local crash, prints the
+  Job ID and reconnect command, then reconnects without requesting new Slurm
+  resources.
   It uses anonymous objects and does not preserve object state.
 - `examples/reconnect_stateful` gives a Counter a persistent ID, disconnects,
   and demonstrates that reconnecting with the same persistent ID preserves its
@@ -220,11 +230,10 @@ from remote.counter import Counter
 from slurmbridge import SlurmNode
 
 
-async def main(target: str, remote_dir: str) -> None:
+async def main(target: str) -> None:
     await SlurmNode.connect(
         target=target,
         codebase="./remote",
-        remote_dir=remote_dir,
     )
 
     try:
@@ -240,9 +249,8 @@ async def main(target: str, remote_dir: str) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("target", help="Slurm login target, such as user@cluster")
-    parser.add_argument("remote_dir", help="Project directory on the cluster")
     arguments = parser.parse_args()
-    asyncio.run(main(arguments.target, arguments.remote_dir))
+    asyncio.run(main(arguments.target))
 ```
 
 `Counter(10)` creates a local constructor description. The awaited
@@ -285,14 +293,14 @@ same persistent ID. Anonymous objects use independently generated UUIDs.
 
 ## Disconnect and reconnect
 
-New mode requires an explicit local codebase and remote project directory.
+New mode requires an explicit local codebase. The remote project directory
+defaults to `.slurmBridge`, but callers may override it with `remote_dir`.
 Each `sbatch()` call generates an independent run ID before submission:
 
 ```python
 await SlurmNode.connect(
     target=target,
     codebase="./remote",
-    remote_dir="projects/qwen-server",
 )
 node = await SlurmNode.sbatch("./job.sh")
 print(node.job_id)
@@ -306,20 +314,24 @@ Python objects:
 await SlurmNode.disconnect()
 ```
 
-In the same local process, reconnect using only the saved Job ID. `disconnect()`
-retains the connection configuration needed by `reconnect()`:
+In a later local process, reconnect directly using the login target and saved
+Job ID. `connect()` is not called on this path:
 
 ```python
-node = await SlurmNode.reconnect("123456")
+node = await SlurmNode.reconnect(target, "123456")
 ```
 
-`reconnect()` resolves `jobs/<job-id>`, verifies `server_info.json`, and rebuilds
-the local SSH tunnel. It does not synchronize code or call `sbatch()`.
+`reconnect()` opens SSH, resolves `~/.slurmBridge/jobs/<job-id>`, verifies the
+Job ID and run ID in `server_info.json`, and rebuilds the local tunnel. It does
+not synchronize code or call `sbatch()`.
 If a selected local forwarding port is claimed before SSH binds it,
 SlurmBridge selects a new port and retries the tunnel setup up to five times.
 
 After `sbatch` returns a Job ID, SlurmBridge creates
-`jobs/<job-id> -> ../.jobs/<run-id>` and prints the Job ID.
+`~/.slurmBridge/jobs/<job-id> -> <remote-dir>/runs/<run-id>` and prints the Job
+ID. The submitted script receives the internal run ID through
+`SLURMBRIDGE_RUN_ID`, and the worker records it in `server_info.json` for
+reconnect validation.
 
 This reuses the existing worker and rebuilds only the local SSH tunnel. It does
 not resubmit the job or recreate local proxies for objects already held by the
