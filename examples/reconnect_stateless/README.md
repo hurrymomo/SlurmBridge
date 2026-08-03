@@ -15,8 +15,9 @@ python main.py connect username@login.cluster.example
 
 Connect mode prints the connection and resource-acquisition time, creates an
 anonymous Counter, prints its value, increments it, and prints the new value.
-It then catches a simulated `ZeroDivisionError` and prints a crash summary
-containing the Job ID, resource-acquisition time, and reconnect command.
+It then catches a simulated `ZeroDivisionError`, prints a summary containing
+the Job ID, resource-acquisition time, and reconnect command, and disconnects
+locally without stopping the Slurm job.
 The empty `remote/__init__.py` is required only to mark `remote/` as a Python
 package; it does not need to contain imports or initialization code.
 

@@ -28,13 +28,13 @@ class ComputeService:
 
     def __init__(
         self,
-        shutdown_event: asyncio.Event | None = None,
+        close_event: asyncio.Event | None = None,
         *,
         rpc_token: str,
     ) -> None:
         self._persistent_objects: dict[str, _ObjectEntry] = {}
         self._non_persistent_objects: dict[str, _ObjectEntry] = {}
-        self._shutdown_event = shutdown_event
+        self._close_event = close_event
         self._rpc_token = rpc_token
 
     def application(self) -> web.Application:
@@ -42,9 +42,9 @@ class ComputeService:
         app.router.add_post("/rpc/health", self._handle(self.health))
         app.router.add_post("/rpc/create", self._handle(self.create))
         app.router.add_post("/rpc/call", self._handle(self.call))
-        app.router.add_post("/rpc/destroy", self._handle(self.destroy))
+        app.router.add_post("/rpc/destroy_many", self._handle(self.destroy_many))
         app.router.add_post("/rpc/reconnect", self._handle(self.reconnect))
-        app.router.add_post("/rpc/shutdown", self._handle(self.shutdown))
+        app.router.add_post("/rpc/close", self._handle(self.close))
         return app
 
     def _handle(
@@ -169,15 +169,19 @@ class ComputeService:
             return await candidate(*args, **kwargs)
         return await asyncio.to_thread(candidate, *args, **kwargs)
 
-    async def destroy(self, payload: dict[str, Any]) -> bool:
-        object_id = self._object_id(payload)
-        objects = self._objects_for(object_id)
-        return await self._destroy_object(objects, object_id)
-
-    async def _destroy_object(
-        self, objects: dict[str, _ObjectEntry], object_id: str
-    ) -> bool:
-        return objects.pop(object_id, None) is not None
+    async def destroy_many(self, payload: dict[str, Any]) -> dict[str, int]:
+        object_ids = payload.get("object_ids")
+        if not isinstance(object_ids, list) or len(object_ids) > 1024:
+            raise ValueError("object_ids must be a list of at most 1024 items")
+        validated_ids = [
+            self._object_id({"object_id": object_id})
+            for object_id in object_ids
+        ]
+        destroyed = 0
+        for object_id in validated_ids:
+            objects = self._objects_for(object_id)
+            destroyed += objects.pop(object_id, None) is not None
+        return {"destroyed": destroyed}
 
     @staticmethod
     def _is_persistent(object_id: str) -> bool:
@@ -194,13 +198,13 @@ class ComputeService:
         self._non_persistent_objects.clear()
         return {"destroyed": destroyed, "preserved": len(self._persistent_objects)}
 
-    async def shutdown(self, _: dict[str, Any]) -> dict[str, Any]:
+    async def close(self, _: dict[str, Any]) -> dict[str, Any]:
         """Release all objects and ask the worker process to exit normally."""
         self._persistent_objects.clear()
         self._non_persistent_objects.clear()
-        if self._shutdown_event is not None:
-            asyncio.get_running_loop().call_later(0.1, self._shutdown_event.set)
-        return {"shutting_down": True}
+        if self._close_event is not None:
+            asyncio.get_running_loop().call_later(0.1, self._close_event.set)
+        return {"closing": True}
 
     @staticmethod
     def _arguments(payload: dict[str, Any]) -> tuple[list[Any], dict[str, Any]]:

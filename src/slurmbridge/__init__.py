@@ -1,8 +1,8 @@
-"""Bridge local Python objects to Slurm compute nodes."""
+"""Bridge local Python objects to remote runtimes."""
 
-from .ComputeNode import ComputeNode
-from .SlurmNode import SlurmNode
 from .proxy import RemoteObject
+from .remote import SlurmRemote
 from .registry import remote
+from .runtime import Runtime
 
-__all__ = ["SlurmNode", "ComputeNode", "RemoteObject", "remote"]
+__all__ = ["SlurmRemote", "Runtime", "RemoteObject", "remote"]

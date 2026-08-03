@@ -2,20 +2,23 @@ import argparse
 import asyncio
 
 from remote.counter import Counter
-from slurmbridge import SlurmNode
+from slurmbridge import SlurmRemote
 
 
 async def main(target: str) -> None:
-    await SlurmNode.connect(target=target, codebase="./remote")
+    remote = await SlurmRemote.connect(
+        target=target,
+        package="./remote",
+    )
 
     try:
         # The script contains only Slurm and environment configuration.
-        # SlurmBridge appends the HTTP worker command to its remote copy.
-        node = await SlurmNode.sbatch("./job.sh")
+        # SlurmRemote appends the Runtime server command to its remote copy.
+        runtime = await remote.acquire("./job.sh")
 
-        # Counter(...) records the constructor call locally. Awaiting .to(node)
-        # immediately creates the real Counter on the compute node.
-        counter = await Counter(10).to(node)
+        # Counter(...) records the constructor call locally. Awaiting
+        # .to(runtime) creates the real Counter in the remote Runtime.
+        counter = await Counter(10).to(runtime)
 
         print(f"[_Read Counter_]: Initial value is {await counter.value()}")
         print(
@@ -27,7 +30,8 @@ async def main(target: str) -> None:
             f"Value after adding 5 is {await counter.increment(5)}"
         )
     finally:
-        await SlurmNode.close()
+        # Gracefully stops every worker and releases every Slurm job.
+        await remote.close()
 
 
 if __name__ == "__main__":

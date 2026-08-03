@@ -59,6 +59,21 @@ class ComputeServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(authorized.status, 200)
         self.assertTrue(json.loads(authorized.text)["ok"])
 
+    async def test_destroy_many_removes_objects_in_one_request(self) -> None:
+        service = ComputeService(rpc_token="test-token")
+        service._non_persistent_objects = {
+            "Counter-1": object(),
+            "Counter-2": object(),
+            "Counter-3": object(),
+        }
+
+        result = await service.destroy_many(
+            {"object_ids": ["Counter-1", "Counter-3", "Counter-missing"]}
+        )
+
+        self.assertEqual(result, {"destroyed": 2})
+        self.assertEqual(list(service._non_persistent_objects), ["Counter-2"])
+
     async def test_reconnect_preserves_persistent_and_destroys_anonymous(self) -> None:
         class_path = f"{__name__}:StatefulObject"
         REMOTE_CLASSES[class_path] = StatefulObject
@@ -256,14 +271,14 @@ class ComputeServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(second["already_exists"])
         self.assertEqual(len(service._non_persistent_objects), 2)
 
-    async def test_shutdown_signals_worker_exit(self) -> None:
-        shutdown_event = asyncio.Event()
-        service = ComputeService(shutdown_event, rpc_token="test-token")
+    async def test_close_signals_worker_exit(self) -> None:
+        close_event = asyncio.Event()
+        service = ComputeService(close_event, rpc_token="test-token")
 
-        result = await service.shutdown({})
-        await asyncio.wait_for(shutdown_event.wait(), timeout=1)
+        result = await service.close({})
+        await asyncio.wait_for(close_event.wait(), timeout=1)
 
-        self.assertEqual(result, {"shutting_down": True})
+        self.assertEqual(result, {"closing": True})
 
 if __name__ == "__main__":
     unittest.main()

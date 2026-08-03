@@ -5,17 +5,17 @@ import asyncio
 import time
 
 from remote.counter import Counter
-from slurmbridge import SlurmNode
+from slurmbridge import SlurmRemote
 
 
 async def connect(target: str) -> None:
-    await SlurmNode.connect(target=target, codebase="./remote")
+    remote = await SlurmRemote.connect(target=target, package="./remote")
     elapsed = 0
     try:
         started_at = time.perf_counter()
-        node = await SlurmNode.sbatch("./job.sh")
+        runtime = await remote.acquire("./job.sh")
         elapsed = time.perf_counter() - started_at
-        counter = await Counter(0).to(node)
+        counter = await Counter(0).to(runtime)
         print(f"Counter value: {await counter.value()}")
         await counter.increment()
         print(f"Counter value after increment: {await counter.value()}")
@@ -25,29 +25,31 @@ async def connect(target: str) -> None:
         except ZeroDivisionError as error:
             print("Crash summary:")
             print(f"  Local application error: {error}")
-            print(f"  Job ID: {node.job_id}")
+            print(f"  Job ID: {runtime.runtime_id}")
             print(f"  Resource acquisition time: {elapsed:.3f}s")
             print(
                 f"  Reconnect with: python main.py reconnect "
-                f"{target} {node.job_id}"
+                f"{target} {runtime.runtime_id}"
             )
     finally:
-        await SlurmNode.disconnect()
+        await remote.disconnect()
 
 
 async def reconnect(target: str, job_id: str) -> None:
     started_at = time.perf_counter()
     elapsed = 0
+    remote = None
     try:
-        node = await SlurmNode.reconnect(target, job_id)
+        remote, runtime = await SlurmRemote.reconnect(target, job_id)
         elapsed = time.perf_counter() - started_at
         print(f"Reconnected in {elapsed:.3f}s")
-        counter = await Counter(100).to(node)
+        counter = await Counter(100).to(runtime)
         print(f"Counter value: {await counter.value()}")
     finally:
         print("Summary:")
         print(f"  Reconnect session time: {elapsed:.3f}s")
-        await SlurmNode.close()
+        if remote is not None:
+            await remote.close()
 
 
 async def main(mode: str, target: str, job_id: str | None) -> None:

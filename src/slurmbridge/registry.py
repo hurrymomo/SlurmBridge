@@ -19,19 +19,17 @@ class RemoteObjectSpec:
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
 
-    async def to(self, node: Any, id: str | None = None) -> Any:
-        """Create or recover this object on one ComputeNode."""
-        from .proxy import bind_remote_object
+    async def to(self, runtime: Any, pid: str | None = None) -> Any:
+        """Create or recover this object on one Runtime."""
+        from .proxy import _bind_remote_object
 
-        proxy = bind_remote_object(
-            node,
+        return await _bind_remote_object(
+            runtime,
             self.class_path,
             self.args,
             self.kwargs,
-            persistent_id=id,
+            persistent_id=pid,
         )
-        await proxy._create()
-        return proxy
 
 
 def remote(cls: _Class) -> _Class:

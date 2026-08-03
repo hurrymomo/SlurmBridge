@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "slurmbridge"
 version = "0.1.0"
 description = "Bridge local Python objects to compute nodes allocated by Slurm."
+license = "MIT"
 requires-python = ">=3.10"
 dependencies = ["aiohttp>=3.9,<4"]
 

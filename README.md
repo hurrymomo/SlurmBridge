@@ -9,17 +9,17 @@ runs on the allocated compute node.
 
 ## How it works
 
-1. `SlurmNode.connect()` opens SSH and synchronizes the local codebase.
+1. `SlurmRemote.connect()` opens SSH and synchronizes the user's Python package.
 2. In new mode, SlurmBridge synchronizes the framework and the user's Python
    package into the explicitly selected remote directory.
-3. `SlurmNode.sbatch()` uploads a user-provided Slurm configuration script.
+3. `SlurmRemote.acquire()` uploads a user-provided Slurm configuration script.
 4. SlurmBridge appends the HTTP worker command to the remote copy of the
    script and submits it with `sbatch`.
 5. The worker imports classes marked with `@remote` and publishes its address.
 6. SlurmBridge opens an SSH tunnel from the local machine to the compute node.
 7. Local proxies send asynchronous HTTP requests to objects stored by the
    worker.
-8. A later process can call `SlurmNode.reconnect(target, job_id)` to rebuild
+8. A later process can call `SlurmRemote.reconnect(target, job_id)` to rebuild
    the SSH tunnel without synchronizing code or submitting another job.
 
 The remote workspace has this layout:
@@ -28,22 +28,18 @@ The remote workspace has this layout:
 <remote-dir>/
 ├── framework/
 │   └── slurmbridge/
-├── codebase/
+├── packages/
 │   └── remote/
-└── runs/
-│   └── <run-id>/
-│       ├── submit.sh
-│       ├── server_info.json
-│       ├── slurm.out
-│       └── slurm.err
+└── jobs/
+    └── Slurm job output files
 ```
 
-Job lookup links always live at the fixed default location, including when a
+Job lookup records always live at the fixed default location, including when a
 custom `remote_dir` is used:
 
 ```text
 ~/.slurmBridge/jobs/
-└── <job-id> -> <remote-dir>/runs/<run-id>
+└── <job-id>.json
 ```
 
 ## Requirements
@@ -107,7 +103,7 @@ files belonging to this example.
 
 Two additional examples demonstrate reconnection:
 
-- `examples/reconnect_stateless` catches a simulated local crash, prints the
+- `examples/reconnect_stateless` catches a simulated local failure, prints the
   Job ID and reconnect command, then reconnects without requesting new Slurm
   resources.
   It uses anonymous objects and does not preserve object state.
@@ -211,9 +207,10 @@ Do not start the worker in this script. SlurmBridge modifies only the uploaded
 copy and appends:
 
 ```bash
-export PYTHONPATH="<remote-dir>/framework:<remote-dir>/codebase:${PYTHONPATH:-}"
-export SLURMBRIDGE_REMOTE=1
-python -m slurmbridge.runtime.worker
+export PYTHONPATH="<remote-dir>/framework:<remote-dir>/packages:${PYTHONPATH:-}"
+python -m slurmbridge.runtime.worker \
+  --package <package-name> \
+  --remote-dir <absolute-remote-dir>
 ```
 
 The local script is never modified.
@@ -227,23 +224,23 @@ import argparse
 import asyncio
 
 from remote.counter import Counter
-from slurmbridge import SlurmNode
+from slurmbridge import SlurmRemote
 
 
 async def main(target: str) -> None:
-    await SlurmNode.connect(
+    remote = await SlurmRemote.connect(
         target=target,
-        codebase="./remote",
+        package="./remote",
     )
 
     try:
-        node = await SlurmNode.sbatch("./job.sh")
-        counter = await Counter(10).to(node)
+        runtime = await remote.acquire("./job.sh")
+        counter = await Counter(10).to(runtime)
 
         print(f"[_Read Counter_]: {await counter.value()}")
         print(f"[_Increment Counter_]: {await counter.increment(5)}")
     finally:
-        await SlurmNode.close()
+        await remote.close()
 
 
 if __name__ == "__main__":
@@ -254,8 +251,8 @@ if __name__ == "__main__":
 ```
 
 `Counter(10)` creates a local constructor description. The awaited
-`.to(node)` call immediately creates the real `Counter` on the compute node and
-returns a local `RemoteObject` proxy.
+`.to(runtime)` call immediately creates the real `Counter` on the compute node
+and returns a local `RemoteObject` proxy.
 
 Before sending a method RPC, the proxy uses the locally registered `@remote`
 class to verify that the method exists and that its positional and keyword
@@ -266,21 +263,21 @@ Give a remote object a persistent ID when its in-memory state must survive a
 local disconnect and reconnect:
 
 ```python
-model = await Model(...).to(node, "main-model")
+model = await Model(...).to(runtime, "main-model")
 ```
 
 After reconnecting to the same Slurm Job ID, using the same persistent ID
 returns the existing remote object without running its constructor again:
 
 ```python
-model = await Model(...).to(node, "main-model")
+model = await Model(...).to(runtime, "main-model")
 ```
 
 Slurm Job IDs and persistent IDs have different roles: the Job ID identifies
 the remote worker, while the persistent ID identifies one object inside that
 worker. When a reconnect is established, the worker releases every anonymous
-object created with `.to(node)` and preserves objects created with
-`.to(node, id)`.
+object created with `.to(runtime)` and preserves objects created with
+`.to(runtime, id)`.
 
 SlurmBridge records the class and JSON constructor arguments used for each
 persistent object. Reusing an ID with the same class and arguments recovers the
@@ -293,17 +290,18 @@ same persistent ID. Anonymous objects use independently generated UUIDs.
 
 ## Disconnect and reconnect
 
-New mode requires an explicit local codebase. The remote project directory
-defaults to `.slurmBridge`, but callers may override it with `remote_dir`.
-Each `sbatch()` call generates an independent run ID before submission:
+New mode requires an explicit local Python package. The remote project
+directory defaults to `.slurmBridge`, but callers may override it with
+`remote_dir`.
+Each `acquire()` call submits an independent Slurm job:
 
 ```python
-await SlurmNode.connect(
+remote = await SlurmRemote.connect(
     target=target,
-    codebase="./remote",
+    package="./remote",
 )
-node = await SlurmNode.sbatch("./job.sh")
-print(node.job_id)
+runtime = await remote.acquire("./job.sh")
+print(runtime.runtime_id)
 ```
 
 The worker does not automatically stop when RPC calls are idle. Disconnecting
@@ -311,27 +309,26 @@ closes only local SSH resources and does not stop the Slurm job or its remote
 Python objects:
 
 ```python
-await SlurmNode.disconnect()
+await remote.disconnect()
 ```
 
 In a later local process, reconnect directly using the login target and saved
 Job ID. `connect()` is not called on this path:
 
 ```python
-node = await SlurmNode.reconnect(target, "123456")
+remote, runtime = await SlurmRemote.reconnect(target, "123456")
 ```
 
-`reconnect()` opens SSH, resolves `~/.slurmBridge/jobs/<job-id>`, verifies the
-Job ID and run ID in `server_info.json`, and rebuilds the local tunnel. It does
-not synchronize code or call `sbatch()`.
+`reconnect()` opens SSH, reads `~/.slurmBridge/jobs/<job-id>.json`, verifies
+the published connection information, and rebuilds the local tunnel. It does
+not synchronize code or submit another job.
 If a selected local forwarding port is claimed before SSH binds it,
 SlurmBridge selects a new port and retries the tunnel setup up to five times.
 
-After `sbatch` returns a Job ID, SlurmBridge creates
-`~/.slurmBridge/jobs/<job-id> -> <remote-dir>/runs/<run-id>` and prints the Job
-ID. The submitted script receives the internal run ID through
-`SLURMBRIDGE_RUN_ID`, and the worker records it in `server_info.json` for
-reconnect validation.
+After the worker starts, it writes its hostname, port, Job ID, remote directory,
+package name, and RPC token to `~/.slurmBridge/jobs/<job-id>.json`. The local
+process reads that record through SSH and exposes the Job ID as
+`runtime.runtime_id`.
 
 This reuses the existing worker and rebuilds only the local SSH tunnel. It does
 not resubmit the job or recreate local proxies for objects already held by the
@@ -398,24 +395,21 @@ by the worker; persistent objects remain until replacement or worker shutdown.
 Gracefully stop all workers and close the shared SSH connection:
 
 ```python
-await SlurmNode.close()
+await remote.close()
 ```
 
-`SlurmNode.close()` first requests an HTTP shutdown so the worker can release
+`SlurmRemote.close()` first requests an HTTP shutdown so each worker can release
 objects and let the Slurm script finish normally. If graceful shutdown fails,
 SlurmBridge falls back to `scancel`.
 
 Close only local tunnels and keep remote jobs running:
 
 ```python
-await SlurmNode.disconnect()
+await remote.disconnect()
 ```
 
-Force-cancel one job:
-
-```python
-await SlurmNode.cancel(node)
-```
+To release one runtime while keeping other jobs managed by the same remote,
+call `await remote.release(runtime)`.
 
 ## Development
 
@@ -431,11 +425,11 @@ python -m unittest discover -s tests -v
 - Do not store access tokens, passwords, or SSH private keys in job scripts.
 - SlurmBridge binds the worker on the compute node and reaches it through an
   SSH tunnel; it does not expose the local tunnel on a public interface.
-- Each worker generates a random RPC token. SlurmBridge stores it in the
-  run-specific `server_info.json`, reads it automatically over SSH during both
+- Each worker generates a random RPC token. SlurmBridge stores it in
+  `~/.slurmBridge/jobs/<job-id>.json`, reads it automatically over SSH during
   initial connection and reconnect, and sends it as a Bearer token with every
   RPC request. Users do not need to save or pass this token themselves.
-- Run directories are mode `700`, and `server_info.json` is mode `600`. RPC
-  tokens are not printed to local logs or Slurm output.
+- Job information files are mode `600`. RPC tokens are not printed to local
+  logs or Slurm output.
 - RPC payloads use JSON. Pickle is not used.
 - Only public Python method names are exposed by the worker.
