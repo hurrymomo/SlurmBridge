@@ -9,18 +9,19 @@ runs on the allocated compute node.
 
 ## How it works
 
-1. `SlurmRemote.connect()` opens SSH and synchronizes the user's Python package.
-2. In new mode, SlurmBridge synchronizes the framework and the user's Python
-   package into the explicitly selected remote directory.
-3. `SlurmRemote.acquire()` uploads a user-provided Slurm configuration script.
+1. `SlurmBackend.connect()` opens SSH and prepares the remote workspace.
+2. `SlurmBackend.sync()` synchronizes the framework and the user's Python
+   package into the selected remote directory.
+3. `SlurmBackend.acquire_runtime()` uploads a user-provided Slurm configuration
+   script.
 4. SlurmBridge appends the HTTP worker command to the remote copy of the
    script and submits it with `sbatch`.
 5. The worker imports classes marked with `@remote` and publishes its address.
 6. SlurmBridge opens an SSH tunnel from the local machine to the compute node.
 7. Local proxies send asynchronous HTTP requests to objects stored by the
    worker.
-8. A later process can call `SlurmRemote.reconnect(target, job_id)` to rebuild
-   the SSH tunnel without synchronizing code or submitting another job.
+8. A later process can connect a backend and call `attach_runtime(job_id)` to
+   rebuild the SSH tunnel without synchronizing code or submitting another job.
 
 The remote workspace has this layout:
 
@@ -101,7 +102,7 @@ python main.py username@login.cluster.example
 Running from this directory makes `./remote` and `./job.sh` resolve to the
 files belonging to this example.
 
-Two additional examples demonstrate reconnection:
+Two examples demonstrate reconnection:
 
 - `examples/reconnect_stateless` catches a simulated local failure, prints the
   Job ID and reconnect command, then reconnects without requesting new Slurm
@@ -110,6 +111,9 @@ Two additional examples demonstrate reconnection:
 - `examples/reconnect_stateful` gives a Counter a persistent ID, disconnects,
   and demonstrates that reconnecting with the same persistent ID preserves its
   remote in-memory state.
+- `examples/counter_runtimes` concurrently acquires two Runtimes, deploys one
+  persistent Counter to each, disconnects after a simulated local crash, and
+  attaches both Job IDs from a new backend.
 
 Run each example from its own directory and follow the commands in that
 directory's README.
@@ -215,6 +219,41 @@ python -m slurmbridge.runtime.worker \
 
 The local script is never modified.
 
+## Run the same backend locally
+
+`LocalBackend` has the same core API as `SlurmBackend`. It runs the
+provided script and worker in a separate process, so remote classes still create
+constructor descriptions in the client and real instances only in the worker:
+
+```python
+from slurmbridge import LocalBackend
+
+backend = await LocalBackend.connect()
+await backend.sync("./remote")
+runtime = await backend.acquire_runtime("./local-job.sh")
+print(runtime.runtime_id)  # PID of the local worker process
+```
+
+The local script is copied to a temporary file and receives the same
+`PYTHONPATH` and worker launcher pattern as a Slurm script. `LocalBackend` uses
+the Python interpreter that started the client, binds the worker only to
+`127.0.0.1`, and uses the worker PID as its job ID. To leave it running and
+attach from a later client process:
+
+```python
+job_id = runtime.runtime_id
+await backend.disconnect()
+
+backend = await LocalBackend.connect()
+runtime = await backend.attach_runtime(job_id)
+```
+
+Local `sync()` validates and directly references the original package directory;
+it does not copy user code. Local Runtime lookup records are stored under
+`~/.slurmBridge/local/runtimes/` so a later process can attach by worker PID.
+Both backends provide `connect`, `sync`, `acquire_runtime`, `attach_runtime`,
+`release`, `disconnect`, and `close`.
+
 ## Run the application
 
 `main.py`:
@@ -224,17 +263,15 @@ import argparse
 import asyncio
 
 from remote.counter import Counter
-from slurmbridge import SlurmRemote
+from slurmbridge import SlurmBackend
 
 
 async def main(target: str) -> None:
-    remote = await SlurmRemote.connect(
-        target=target,
-        package="./remote",
-    )
+    remote = await SlurmBackend.connect(target=target)
+    await remote.sync("./remote")
 
     try:
-        runtime = await remote.acquire("./job.sh")
+        runtime = await remote.acquire_runtime("./job.sh")
         counter = await Counter(10).to(runtime)
 
         print(f"[_Read Counter_]: {await counter.value()}")
@@ -290,17 +327,14 @@ same persistent ID. Anonymous objects use independently generated UUIDs.
 
 ## Disconnect and reconnect
 
-New mode requires an explicit local Python package. The remote project
+Creating a Runtime requires an explicit `sync()` first. The remote project
 directory defaults to `.slurmBridge`, but callers may override it with
-`remote_dir`.
-Each `acquire()` call submits an independent Slurm job:
+`remote_dir`. Each `acquire_runtime()` call submits an independent Slurm job:
 
 ```python
-remote = await SlurmRemote.connect(
-    target=target,
-    package="./remote",
-)
-runtime = await remote.acquire("./job.sh")
+remote = await SlurmBackend.connect(target=target)
+await remote.sync("./remote")
+runtime = await remote.acquire_runtime("./job.sh")
 print(runtime.runtime_id)
 ```
 
@@ -312,15 +346,16 @@ Python objects:
 await remote.disconnect()
 ```
 
-In a later local process, reconnect directly using the login target and saved
-Job ID. `connect()` is not called on this path:
+In a later local process, connect to the login node and attach using the saved
+Job ID. Attaching does not require `sync()`:
 
 ```python
-remote, runtime = await SlurmRemote.reconnect(target, "123456")
+remote = await SlurmBackend.connect(target)
+runtime = await remote.attach_runtime("123456")
 ```
 
-`reconnect()` opens SSH, reads `~/.slurmBridge/jobs/<job-id>.json`, verifies
-the published connection information, and rebuilds the local tunnel. It does
+`attach_runtime()` reads `~/.slurmBridge/jobs/<job-id>.json`, verifies the
+published connection information, and rebuilds the local tunnel. It does
 not synchronize code or submit another job.
 If a selected local forwarding port is claimed before SSH binds it,
 SlurmBridge selects a new port and retries the tunnel setup up to five times.
@@ -398,7 +433,7 @@ Gracefully stop all workers and close the shared SSH connection:
 await remote.close()
 ```
 
-`SlurmRemote.close()` first requests an HTTP shutdown so each worker can release
+`SlurmBackend.close()` first requests an HTTP shutdown so each worker can release
 objects and let the Slurm script finish normally. If graceful shutdown fails,
 SlurmBridge falls back to `scancel`.
 

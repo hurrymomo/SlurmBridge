@@ -100,7 +100,7 @@ class _Job:
     tunnel: asyncio.subprocess.Process
 
 
-class SlurmRemote:
+class SlurmBackend:
     """SSH connection and Runtime provider for one Slurm account."""
 
     def __init__(self) -> None:
@@ -115,28 +115,21 @@ class SlurmRemote:
         self._allocation_timeout = 1800.0
         self._startup_timeout = 300.0
         self._package_name: str | None = None
-        self._reconnect_info: tuple[str, str, int, str] | None = None
 
     @classmethod
     async def connect(
         cls,
         target: str,
         *,
-        package: str | Path,
         remote_dir: str = ".slurmBridge",
         ssh_options: Sequence[str] = (),
         allocation_timeout: float = 1800,
         startup_timeout: float = 300,
-    ) -> SlurmRemote:
+    ) -> SlurmBackend:
         remote = cls()
-        local_package = remote._validate_connect_args(
-            target,
-            remote_dir=remote_dir,
-            package=package,
-        )
+        _validate_target(target)
+        _validate_remote_dir(remote_dir)
         remote.target = target
-        remote.package = local_package
-        remote._package_name = local_package.name
         remote.ssh_options = tuple(ssh_options)
         remote._allocation_timeout = allocation_timeout
         remote._startup_timeout = startup_timeout
@@ -149,56 +142,31 @@ class SlurmRemote:
             remote._remote_project_dir = await remote._resolve_remote_dir(remote_dir)
             index_root = await remote._resolve_remote_dir(".slurmBridge")
             remote._job_index_dir = index_root + "/jobs"
-            await remote._prepare_new(local_package)
+            await remote._prepare_workspace()
         except BaseException:
             await remote._cleanup_connection()
             raise
 
-        logger.info("[_Connect_]: mode: new")
+        logger.info("[_Connect_]: Ready")
         return remote
 
-    @classmethod
-    async def reconnect(
-        cls,
-        target: str,
-        job_id: str,
-        *,
-        ssh_options: Sequence[str] = (),
-        startup_timeout: float = 300,
-    ) -> tuple[SlurmRemote, Runtime]:
-        """Rebuild a Remote and Runtime for a server left by a local crash."""
-        _validate_target(target)
+    async def sync(self, package: str | Path) -> None:
+        """Synchronize one local Python package for future Runtime acquisition."""
+        self._require_connected()
+        local_package = self._validate_package(package)
+        await self._sync_project(local_package)
+        self.package = local_package
+        self._package_name = local_package.name
+
+    async def attach_runtime(self, job_id: str) -> Runtime:
+        """Attach to a Runtime left running by an existing Slurm job."""
+        self._require_connected()
         _validate_job_id(job_id)
+        reconnect_info = await self._read_reconnect_info(job_id)
+        return await self._restore_runtime(reconnect_info)
 
-        remote = cls()
-        remote.target = target
-        remote.ssh_options = tuple(ssh_options)
-        remote._startup_timeout = startup_timeout
-        remote._control_path = str(
-            Path(tempfile.gettempdir())
-            / f"slurmbridge-{os.getuid()}-{uuid.uuid4().hex[:10]}.sock"
-        )
-        try:
-            await remote._open_ssh_master()
-            index_root = await remote._resolve_remote_dir(".slurmBridge")
-            remote._job_index_dir = index_root + "/jobs"
-            await remote._prepare_reconnect(job_id)
-            runtime = await remote._restore_runtime()
-        except BaseException:
-            await remote._cleanup_connection()
-            raise
-
-        return remote, runtime
-
-    def _validate_connect_args(
-        self,
-        target: str,
-        *,
-        remote_dir: str,
-        package: str | Path,
-    ) -> Path:
-        _validate_remote_dir(remote_dir)
-        _validate_target(target)
+    @staticmethod
+    def _validate_package(package: str | Path) -> Path:
         local_package = Path(package)
         if not local_package.is_dir():
             raise FileNotFoundError(
@@ -238,12 +206,17 @@ class SlurmRemote:
             )
         self._reset()
 
-    async def acquire(
+    async def acquire_runtime(
         self,
         script: str | Path,
     ) -> Runtime:
         """Submit a new job and return its connected Runtime."""
         self._require_connected()
+        if self.package is None or self._package_name is None:
+            raise RuntimeError(
+                "No package is synchronized; call sync(package) before "
+                "acquire_runtime()"
+            )
 
         script_path = Path(script)
         if not script_path.is_file():
@@ -298,9 +271,10 @@ class SlurmRemote:
             )
             raise
 
-    async def _restore_runtime(self) -> Runtime:
-        assert self._reconnect_info is not None
-        job_id, compute_host, remote_port, rpc_token = self._reconnect_info
+    async def _restore_runtime(
+        self, reconnect_info: tuple[str, str, int, str]
+    ) -> Runtime:
+        job_id, compute_host, remote_port, rpc_token = reconnect_info
         if job_id in self._jobs:
             raise RuntimeError(f"Slurm job {job_id} is already attached")
         state = (await self._ssh(f"squeue -h -j {job_id} -o '%T'")).strip()
@@ -327,7 +301,7 @@ class SlurmRemote:
         )
         return runtime
 
-    async def _prepare_new(self, package: Path) -> None:
+    async def _prepare_workspace(self) -> None:
         assert self._remote_project_dir is not None and self._job_index_dir is not None
         package_root = self._remote_project_dir + "/packages"
         await self._ssh(
@@ -337,21 +311,20 @@ class SlurmRemote:
             f"{shlex.quote(package_root)} "
             f"{shlex.quote(self._remote_project_dir + '/framework/slurmbridge')}"
         )
-        await self._sync_project(package)
 
-    async def _prepare_reconnect(self, job_id: str) -> None:
+    async def _read_reconnect_info(
+        self, job_id: str
+    ) -> tuple[str, str, int, str]:
         assert self._job_index_dir is not None
         raw = await self._read_server_info(job_id)
         if not raw:
             raise RuntimeError(f"No server info found for Slurm job {job_id}")
-        published_job_id, remote_dir, package_name, hostname, port, rpc_token = (
+        published_job_id, _, _, hostname, port, rpc_token = (
             self._parse_server_info(raw)
         )
         if published_job_id != job_id:
             raise RuntimeError("Worker published a different Slurm job ID")
-        self._remote_project_dir = remote_dir
-        self._package_name = package_name
-        self._reconnect_info = (published_job_id, hostname, port, rpc_token)
+        return published_job_id, hostname, port, rpc_token
 
     async def _resolve_remote_dir(self, remote_dir: str) -> str:
         if remote_dir.startswith("~/"):
@@ -375,7 +348,7 @@ class SlurmRemote:
             raise TypeError("runtime must be a Runtime")
         job = self._jobs.get(runtime.runtime_id)
         if job is None or job.runtime is not runtime:
-            raise ValueError("runtime does not belong to this SlurmRemote")
+            raise ValueError("runtime does not belong to this SlurmBackend")
         try:
             await self._close_runtime(runtime.runtime_id)
         except (
@@ -728,7 +701,7 @@ class SlurmRemote:
 
     def _require_connected(self) -> None:
         if not self._connected:
-            raise RuntimeError("Call SlurmRemote.connect(...) first")
+            raise RuntimeError("Call SlurmBackend.connect(...) first")
 
     def _reset(self) -> None:
         self.target = None
@@ -740,4 +713,3 @@ class SlurmRemote:
         self._job_index_dir = None
         self._connected = False
         self._package_name = None
-        self._reconnect_info = None

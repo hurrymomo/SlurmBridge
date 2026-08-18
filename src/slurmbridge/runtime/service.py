@@ -34,6 +34,7 @@ class ComputeService:
     ) -> None:
         self._persistent_objects: dict[str, _ObjectEntry] = {}
         self._non_persistent_objects: dict[str, _ObjectEntry] = {}
+        self._persistent_create_locks: dict[str, asyncio.Lock] = {}
         self._close_event = close_event
         self._rpc_token = rpc_token
 
@@ -114,6 +115,14 @@ class ComputeService:
             separators=(",", ":"),
         )
         objects = self._objects_for(object_id)
+        if self._is_persistent(object_id):
+            lock = self._persistent_create_locks.setdefault(
+                object_id, asyncio.Lock()
+            )
+            async with lock:
+                return await self._create_object(
+                    objects, object_id, cls, class_path, spec, args, kwargs
+                )
         return await self._create_object(
             objects, object_id, cls, class_path, spec, args, kwargs
         )

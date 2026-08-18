@@ -1,3 +1,4 @@
-from .slurm import SlurmRemote
+from .local import LocalBackend
+from .slurm import SlurmBackend
 
-__all__ = ["SlurmRemote"]
+__all__ = ["LocalBackend", "SlurmBackend"]

@@ -5,15 +5,16 @@ import asyncio
 import time
 
 from remote.counter import Counter
-from slurmbridge import SlurmRemote
+from slurmbridge import SlurmBackend
 
 
 async def connect(target: str) -> None:
-    remote = await SlurmRemote.connect(target=target, package="./remote")
+    remote = await SlurmBackend.connect(target=target)
+    await remote.sync("./remote")
     elapsed = 0
     try:
         started_at = time.perf_counter()
-        runtime = await remote.acquire("./job.sh")
+        runtime = await remote.acquire_runtime("./job.sh")
         elapsed = time.perf_counter() - started_at
         counter = await Counter(0).to(runtime)
         print(f"Counter value: {await counter.value()}")
@@ -40,7 +41,8 @@ async def reconnect(target: str, job_id: str) -> None:
     elapsed = 0
     remote = None
     try:
-        remote, runtime = await SlurmRemote.reconnect(target, job_id)
+        remote = await SlurmBackend.connect(target)
+        runtime = await remote.attach_runtime(job_id)
         elapsed = time.perf_counter() - started_at
         print(f"Reconnected in {elapsed:.3f}s")
         counter = await Counter(100).to(runtime)

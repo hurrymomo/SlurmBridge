@@ -7,13 +7,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from slurmbridge import Runtime, SlurmRemote
+from slurmbridge import Runtime, SlurmBackend
 
 
-class SlurmRemoteTest(unittest.IsolatedAsyncioTestCase):
+class SlurmBackendTest(unittest.IsolatedAsyncioTestCase):
     async def test_connections_have_independent_state(self) -> None:
-        first = SlurmRemote()
-        second = SlurmRemote()
+        first = SlurmBackend()
+        second = SlurmBackend()
 
         first.target = "first.example"
         first._jobs["123"] = object()
@@ -21,48 +21,44 @@ class SlurmRemoteTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(second.target)
         self.assertEqual(second._jobs, {})
 
-    async def test_connect_syncs_package_and_returns_instance(self) -> None:
+    async def test_connect_returns_unsynchronized_backend(self) -> None:
+        with (
+            patch.object(SlurmBackend, "_run", new=AsyncMock()),
+            patch.object(
+                SlurmBackend,
+                "_resolve_remote_dir",
+                new=AsyncMock(return_value="/remote/project"),
+            ),
+        ):
+            remote = await SlurmBackend.connect("login.example")
+
+        self.assertIsInstance(remote, SlurmBackend)
+        self.assertEqual(remote.target, "login.example")
+        self.assertIsNone(remote.package)
+
+    async def test_sync_validates_and_synchronizes_package(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             package = Path(directory) / "abc"
             package.mkdir()
             (package / "__init__.py").touch()
-            with (
-                patch.object(SlurmRemote, "_run", new=AsyncMock()),
-                patch.object(
-                    SlurmRemote,
-                    "_resolve_remote_dir",
-                    new=AsyncMock(return_value="/remote/project"),
-                ),
-                patch.object(
-                    SlurmRemote, "_sync_project", new=AsyncMock()
-                ) as sync_project,
-            ):
-                remote = await SlurmRemote.connect(
-                    "login.example", package=package
-                )
+            remote = SlurmBackend()
+            remote._connected = True
+            remote._remote_project_dir = "/remote/project"
+            with patch.object(
+                remote, "_sync_project", new=AsyncMock()
+            ) as sync_project:
+                await remote.sync(package)
 
-        self.assertIsInstance(remote, SlurmRemote)
-        self.assertEqual(remote.target, "login.example")
         self.assertEqual(remote.package, package)
         self.assertEqual(remote._package_name, "abc")
         sync_project.assert_awaited_once_with(package)
 
-    async def test_connect_requires_package(self) -> None:
-        with self.assertRaises(TypeError):
-            await SlurmRemote.connect("login.example")
-
-    async def test_connect_validates_package(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            with self.assertRaisesRegex(FileNotFoundError, "__init__.py"):
-                await SlurmRemote.connect(
-                    "login.example", package=directory
-                )
-
     async def test_acquire_returns_runtime(self) -> None:
-        remote = SlurmRemote()
+        remote = SlurmBackend()
         remote._connected = True
         remote._remote_project_dir = "/remote/project"
         remote._job_index_dir = "/home/user/.slurmBridge/jobs"
+        remote.package = Path("abc")
         remote._package_name = "abc"
         runtime = self._runtime("123")
 
@@ -85,7 +81,7 @@ class SlurmRemoteTest(unittest.IsolatedAsyncioTestCase):
                 remote, "_attach_worker", new=AsyncMock(return_value=runtime)
             ),
         ):
-            result = await remote.acquire(script.name)
+            result = await remote.acquire_runtime(script.name)
 
         self.assertIs(result, runtime)
         uploaded_path = upload.await_args.args[1]
@@ -98,7 +94,10 @@ class SlurmRemoteTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("--output", submitted)
         self.assertNotIn("--error", submitted)
 
-    async def test_reconnect_returns_remote_and_runtime(self) -> None:
+    async def test_attach_runtime_returns_runtime(self) -> None:
+        remote = SlurmBackend()
+        remote._connected = True
+        remote._job_index_dir = "/home/user/.slurmBridge/jobs"
         runtime = self._runtime("456")
         server_info = json.dumps(
             {
@@ -113,47 +112,39 @@ class SlurmRemoteTest(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(
-                SlurmRemote,
-                "_run",
-                new=AsyncMock(),
-            ),
-            patch.object(
-                SlurmRemote,
-                "_resolve_remote_dir",
-                new=AsyncMock(return_value="/home/user/.slurmBridge"),
-            ),
-            patch.object(
-                SlurmRemote,
+                remote,
                 "_ssh",
                 new=AsyncMock(return_value="RUNNING"),
             ),
             patch.object(
-                SlurmRemote,
+                remote,
                 "_read_server_info",
                 new=AsyncMock(return_value=server_info),
             ),
             patch.object(
-                SlurmRemote,
+                remote,
                 "_attach_worker",
                 new=AsyncMock(return_value=runtime),
             ),
             patch.object(runtime, "reconnect", new=AsyncMock()) as reconnect,
         ):
-            remote, result = await SlurmRemote.reconnect(
-                "login.example", "456"
-            )
+            result = await remote.attach_runtime("456")
 
-        self.assertIsInstance(remote, SlurmRemote)
         self.assertIs(result, runtime)
-        self.assertEqual(remote._remote_project_dir, "/remote/project")
-        self.assertEqual(remote._package_name, "abc")
         reconnect.assert_awaited_once_with()
 
+    async def test_acquire_runtime_requires_sync(self) -> None:
+        remote = SlurmBackend()
+        remote._connected = True
+        with self.assertRaisesRegex(RuntimeError, "call sync"):
+            await remote.acquire_runtime("job.sh")
+
     async def test_acquire_cancels_submitted_job_when_startup_fails(self) -> None:
-        remote = SlurmRemote()
+        remote = SlurmBackend()
         remote._connected = True
         remote._remote_project_dir = "/remote/project"
         remote._job_index_dir = "/home/user/.slurmBridge/jobs"
+        remote.package = Path("abc")
         remote._package_name = "abc"
 
         with (
@@ -168,12 +159,12 @@ class SlurmRemoteTest(unittest.IsolatedAsyncioTestCase):
             patch.object(remote, "_close_job", new=AsyncMock()) as close_job,
         ):
             with self.assertRaisesRegex(RuntimeError, "worker failed"):
-                await remote.acquire(script.name)
+                await remote.acquire_runtime(script.name)
 
         close_job.assert_awaited_once_with("123", cancel=True)
 
     async def test_release_closes_runtime_and_slurm_job(self) -> None:
-        remote = SlurmRemote()
+        remote = SlurmBackend()
         runtime = self._runtime("789")
         remote._jobs["789"] = SimpleNamespace(runtime=runtime, tunnel=None)
 
@@ -183,7 +174,7 @@ class SlurmRemoteTest(unittest.IsolatedAsyncioTestCase):
         close.assert_awaited_once_with("789")
 
     async def test_close_releases_every_runtime(self) -> None:
-        remote = SlurmRemote()
+        remote = SlurmBackend()
         first = self._runtime("1")
         second = self._runtime("2")
         remote._jobs = {
@@ -200,7 +191,7 @@ class SlurmRemoteTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_disconnect_closes_local_resources_without_remote_close(self) -> None:
-        remote = SlurmRemote()
+        remote = SlurmBackend()
         remote._connected = True
         remote.target = "login.example"
         remote._control_path = "/tmp/control"
@@ -225,7 +216,7 @@ class SlurmRemoteTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(remote._connected)
 
     async def test_attach_worker_closes_session_when_health_check_fails(self) -> None:
-        remote = SlurmRemote()
+        remote = SlurmBackend()
         runtime = self._runtime("123")
         tunnel = object()
 

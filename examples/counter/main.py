@@ -2,19 +2,17 @@ import argparse
 import asyncio
 
 from remote.counter import Counter
-from slurmbridge import SlurmRemote
+from slurmbridge import SlurmBackend
 
 
 async def main(target: str) -> None:
-    remote = await SlurmRemote.connect(
-        target=target,
-        package="./remote",
-    )
+    remote = await SlurmBackend.connect(target=target)
+    await remote.sync("./remote")
 
     try:
         # The script contains only Slurm and environment configuration.
-        # SlurmRemote appends the Runtime server command to its remote copy.
-        runtime = await remote.acquire("./job.sh")
+        # SlurmBackend appends the Runtime server command to its remote copy.
+        runtime = await remote.acquire_runtime("./job.sh")
 
         # Counter(...) records the constructor call locally. Awaiting
         # .to(runtime) creates the real Counter in the remote Runtime.

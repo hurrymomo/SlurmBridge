@@ -118,9 +118,9 @@ class ComputeServiceTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(recovered["already_exists"])
 
-    async def test_same_persistent_id_concurrent_create_is_not_serialized(self) -> None:
-        class_path = f"{__name__}:ConcurrentConstructor"
-        REMOTE_CLASSES[class_path] = ConcurrentConstructor
+    async def test_same_persistent_id_concurrent_create_is_serialized(self) -> None:
+        class_path = f"{__name__}:StatefulObject"
+        REMOTE_CLASSES[class_path] = StatefulObject
         service = ComputeService(rpc_token="test-token")
         payload = {
             "object_id": "@persistent:model",
@@ -135,11 +135,12 @@ class ComputeServiceTest(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             REMOTE_CLASSES.pop(class_path, None)
-            ConcurrentConstructor.barrier.reset()
 
-        self.assertEqual(ConcurrentConstructor.constructions, 2)
-        self.assertFalse(first["already_exists"])
-        self.assertFalse(second["already_exists"])
+        self.assertEqual(StatefulObject.constructions, 1)
+        self.assertEqual(
+            sorted([first["already_exists"], second["already_exists"]]),
+            [False, True],
+        )
         self.assertIn("@persistent:model", service._persistent_objects)
 
     async def test_constructor_conflict_automatically_replaces_object(self) -> None:
